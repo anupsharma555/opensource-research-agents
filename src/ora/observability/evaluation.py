@@ -13,6 +13,12 @@ KIND = "evaluation_observation"
 SCHEMA = "ora.evaluation_observation.v1"
 BASIS = "agent_validation_transport_ledger"
 CAPTURE_MODE = "ledger_reconciled"
+
+
+def _model_http_attempts(budget: dict) -> int:
+    """A certified local guard stop is a ledger entry, not an HTTP attempt."""
+    return sum(item.get("state") != "pre_http_no_effect"
+               for item in budget["model_attempts"])
 _OUTCOMES = frozenset({
     "completed", "observation_window_ended", "campaign_phase_cap",
     "mission_cancelled", "mission_failed",
@@ -23,6 +29,7 @@ _OUTCOMES = frozenset({
     "unknown_model_usage", "model_http_error", "endpoint_not_https",
     "endpoint_invalid", "model_endpoint_mismatch", "model_request_invalid",
     "model_request_mismatch", "response_capture_limit", "uncertain_transport",
+    "pre_http_no_effect",
     "provider_daily_quota_wait", "other",
 })
 
@@ -135,7 +142,7 @@ def combine_validation_ledgers(
             effective_tokens = revision["new_limit_tokens"]
         remaining_tokens = effective_tokens - prior["planned_tokens"]
         remaining_model = (None if base["model"] is None else
-                           base["model"] - len(prior["model_attempts"]))
+                           base["model"] - _model_http_attempts(prior))
         remaining_retrieval = base["retrieval"] - len(prior["retrieval_attempts"])
         expected = {"model": remaining_model, "tokens": remaining_tokens,
                     "retrieval": remaining_retrieval}
@@ -146,7 +153,7 @@ def combine_validation_ledgers(
                 or remaining_model is not None and remaining_model < 1
                 or phase_limits != expected
                 or remaining_model is not None
-                and len(phase["model_attempts"]) > remaining_model
+                and _model_http_attempts(phase) > remaining_model
                 or len(phase["retrieval_attempts"]) > remaining_retrieval
                 or prior["peak_planned_tokens"] > base["tokens"]
                 or phase["peak_planned_tokens"] > remaining_tokens):
@@ -206,7 +213,7 @@ def record_evaluation_observation(
         "run_id": run_id, "outcome": _outcome(outcome),
         "capture_mode": CAPTURE_MODE,
         "observation_stopped": True,
-        "model_http_attempts": len(budget["model_attempts"]),
+        "model_http_attempts": _model_http_attempts(budget),
         "retrieval_http_attempts": len(budget["retrieval_attempts"]),
         "elapsed_seconds": float(elapsed_seconds),
         "ledger_sha256": digest,
@@ -262,14 +269,14 @@ def advance_evaluation_observation(
             or prior["body"].get("capture_mode") != CAPTURE_MODE):
         raise StateError("Prior observation does not belong to this exact run")
     previous = prior["body"]
-    if (len(cumulative_budget["model_attempts"]) < previous["model_http_attempts"]
+    if (_model_http_attempts(cumulative_budget) < previous["model_http_attempts"]
             or len(cumulative_budget["retrieval_attempts"])
             < previous["retrieval_http_attempts"]):
         raise StateError("Continuation cannot reduce prior HTTP attempt counts")
     cumulative_digest = hashlib.sha256(canonical(cumulative_budget).encode()).hexdigest()
     body = {**previous,
             "outcome": safe_outcome,
-            "model_http_attempts": len(cumulative_budget["model_attempts"]),
+            "model_http_attempts": _model_http_attempts(cumulative_budget),
             "retrieval_http_attempts": len(cumulative_budget["retrieval_attempts"]),
             "elapsed_seconds": previous["elapsed_seconds"] + float(phase_elapsed_seconds),
             "ledger_sha256": cumulative_digest}

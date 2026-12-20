@@ -32,10 +32,113 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "model": {
+                "const": "qwen/qwen3.8-27b"
+              }
+            },
+            "required": [
+              "model"
+            ]
+          },
+          "then": {
+            "properties": {
+              "maxCompletionTokens": {
+                "maximum": 16384
+              },
+              "reasoningEffort": {
+                "enum": [
+                  "none",
+                  "low",
+                  "medium",
+                  "high",
+                  null
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "model": {
+                "const": "gemini-3.5-flash-lite"
+              }
+            },
+            "required": [
+              "model"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reasoningEffort": {
+                "enum": [
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  null
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "openrouter"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "credentialProfile": {
+                "enum": [
+                  "primary",
+                  null
+                ]
+              },
+              "maxCompletionTokens": {
+                "maximum": 10000
+              },
+              "model": {
+                "const": "openai/gpt-oss-120b"
+              },
+              "reasoningEffort": {
+                "enum": [
+                  "medium",
+                  null
+                ]
+              }
+            }
+          }
         }
       ],
       "description": "Optional per-alias model choice for a new research run.",
       "properties": {
+        "credentialProfile": {
+          "anyOf": [
+            {
+              "enum": [
+                "primary",
+                "backup"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Credentialprofile"
+        },
         "maxCompletionTokens": {
           "anyOf": [
             {
@@ -53,15 +156,32 @@
         "model": {
           "enum": [
             "openai/gpt-oss-120b",
-            "qwen/qwen3.8-27b"
+            "qwen/qwen3.8-27b",
+            "gemini-3.5-flash-lite"
           ],
           "title": "Model",
           "type": "string"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "const": "openrouter",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opt this actor into the pinned OpenRouter GPT-OSS route.",
+          "title": "Provider"
         },
         "reasoningEffort": {
           "anyOf": [
             {
               "enum": [
+                "none",
+                "minimal",
                 "low",
                 "medium",
                 "high"
@@ -86,6 +206,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
+    "actorRoutes": {
+      "default": false,
+      "title": "Actorroutes",
+      "type": "boolean"
+    },
     "agentIds": {
       "items": {
         "maxLength": 160,
@@ -114,6 +239,27 @@
       ],
       "default": null,
       "title": "Agentmodels"
+    },
+    "agentObjectives": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "propertyNames": {
+            "maxLength": 160,
+            "minLength": 1
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional starting task objectives keyed by selected agent ID. The question is the shared mission objective.",
+      "title": "Agentobjectives"
     },
     "allowVision": {
       "default": false,

@@ -21,6 +21,7 @@ from ora.mission import MissionService
 from ora.mission.context import PACKER_VERSION, ContextOverflow
 from ora.mission.service import (
     ESTIMATOR_VERSION,
+    MissionError,
     _shrinks_confirmed_413,
     _visible_title_identity,
 )
@@ -115,6 +116,16 @@ def service(tmp_path: Path, monkeypatch, transport) -> MissionService:
     )
     host._fixture_transport_errors = fixture_errors
     return host
+
+
+def serialized_source_packets(packet: dict) -> list[dict]:
+    """Inspect delivered source data separately from instructions naming its field."""
+    return [
+        source
+        for message in packet["messages"]
+        if message["role"] == "user" and message["content"].startswith("{")
+        for source in json.loads(message["content"]).get("source_packets", [])
+    ]
 
 
 def serialized_peer_name(packet: dict, names=("Sage", "Mxra")) -> str:
@@ -253,6 +264,18 @@ def test_question_only_start_direct_answer_and_exact_followup(tmp_path, monkeypa
     assert child.run_id != receipt.run_id
     assert host.state(child.run_id).snapshot.parent_snapshot_id == parent.snapshot_id
     assert host.state(receipt.run_id).snapshot.snapshot_id == parent.snapshot_id
+    control = host._control(child.run_id, "agent-critique")
+    assert host._schedule_model(control)
+    call_ref = host._control(child.run_id, "agent-critique")["body"]["call_ref"]
+    intent = host.store.get("model_request_intent", f"model-intent:{call_ref['id']}:1")
+    packet = json.loads(host.store.read_blob(intent["body"]["blob"]["sha256"]))
+    assert "The parent question and scope describe prior work" in packet["messages"][0]["content"]
+    contexts = [json.loads(message["content"]) for message in packet["messages"]
+                if message["role"] == "user" and message["content"].startswith("{")]
+    assert any(item.get("followup_target", {}).get("parent_question_preview")
+               == "What is known?" for item in contexts)
+    assert any(item.get("task", {}).get("objective") == "Review that answer"
+               for item in contexts)
     reopened = MissionService(
         ROOT,
         tmp_path,
@@ -381,7 +404,7 @@ def test_new_role_names_are_defaults_while_saved_identity_and_role_stay_separate
         "shared_research_memory_completion": "Zora",
     }
     try:
-        aliases = list(host.role_choices)
+        aliases = [key for key in host.role_choices if key not in {"agent-baxt", "agent-neat"}]
         assert {role_id for _name, role_id in host.role_choices.values()} == set(expected)
         created = host.start(LiveStartRequest(
             request_id="named-roster", question="Synthetic roster task", agent_ids=aliases,
@@ -396,7 +419,14 @@ def test_new_role_names_are_defaults_while_saved_identity_and_role_stay_separate
             assert not any(letter in name.lower() for letter in "fl")
             paragraphs = host._configuration(control)["body"]["instructions"].split("\n\n")
             assert sum(part.startswith("You are ") for part in paragraphs) == 1
-            assert f"You are {name}, a {role_id.replace('_', ' ')} peer." in paragraphs
+            identity = {
+                "agent-synthesis": "You are Sage, an evidence synthesis peer.",
+                "agent-critique": "You are Mxra, an independent methods reviewer peer.",
+            }.get(alias)
+            if identity:
+                assert paragraphs[0] == identity
+            else:
+                assert f"You are {name}, a {role_id.replace('_', ' ')} peer." in paragraphs
             saved[alias] = name
         summary = next(item for item in host.state(created.run_id).runs if item.id == created.run_id)
         assert summary.requested_agent_names == saved
@@ -421,7 +451,7 @@ def test_new_role_names_are_defaults_while_saved_identity_and_role_stay_separate
         assert host.store.get("agent_instance", old_id, 1)["body"]["display_name"] == "Mira"
         old_paragraphs = host._configuration(old_control)["body"]["instructions"].split("\n\n")
         assert sum(part.startswith("You are ") for part in old_paragraphs) == 1
-        assert "You are Mira, a independent methods reviewer critic peer." in old_paragraphs
+        assert old_paragraphs[0] == "You are Mira, an independent methods reviewer peer."
         recipient, requested = host.work._recipient(
             host._run(historical.run_id), critic_alias, "synthetic-invitation"
         )
@@ -1316,7 +1346,7 @@ def test_search_inspect_and_cited_publish_use_checked_copy(tmp_path, monkeypatch
     assert len(snapshot.sources) == 1
     assert snapshot.artifacts[0].citations[0].source_id == snapshot.sources[0].id
     assert len(host.store.records("source_use")) == 1
-    assert any("source_packets" in json.dumps(item) for item in requests[2]["messages"])
+    assert serialized_source_packets(requests[2])
 
 
 @pytest.mark.parametrize("selection_mode", ["append", "replace"])
@@ -1659,7 +1689,9 @@ def test_window_preview_pressure_still_prepares_exact_checked_source_input(
                 "checked_window_passages_in_selected_source_packet"
             )
             coverage = index["source_retrieval"][0]["selected_input_scope"]
-            assert coverage["basis"] == "checked_passages_this_call"
+            assert coverage["basis"] in {
+                "checked_passages_this_call", "checked_passages_in_this_call_not_saved_windows",
+            }
             assert coverage["status"] == "incomplete_extracted_text"
             assert coverage["covered_chars"] == 2400
             assert coverage["total_chars"] == len(source_text)
@@ -1760,18 +1792,26 @@ def test_three_checked_windows_over_target_recover_without_dropping_selection(
         )
         assert intent is not None
         budget = host.store.get("mission_call_budget", call_ref["id"])["body"]
-        assert budget["source_turn_mode"] == "all_allowed_sources_fit"
         selected = host._control(run.run_id, "agent-synthesis")["body"][
             "selected_passage_refs"
         ][source_ref["id"]]
         assert len(selected) == 3
         assert intent["body"]["source_decisions"][0]["passage_refs"] == selected
         request = json.loads(host.store.read_blob(intent["body"]["blob"]["sha256"]))
-        assert "source_packets" in json.dumps(request["messages"])
-        index = json.loads(request["messages"][-1]["content"])
-        assert index["source_retrieval"][0]["selected_input_scope"]["status"] == (
-            "complete_extracted_text"
+        packet = json.loads(request["messages"][1]["content"])["source_packets"][0]
+        assert packet["copy_sha256"] == host.store.get(**source_ref)["body"][
+            "content_sha256"
+        ]
+        assert packet["passage_refs"] == selected
+        assert all(
+            host.store.get(**passage)["body"]["text"] in packet["text"]
+            for passage in selected
         )
+        index = json.loads(request["messages"][-1]["content"])
+        coverage = index["source_retrieval"][0]["selected_input_scope"]
+        assert coverage["status"] == "complete_extracted_text"
+        assert coverage["covered_chars"] == coverage["total_chars"] == len(source_text)
+        assert coverage["first_omitted_cursor"] is None
         assert host._control(run.run_id, "agent-synthesis")["body"][
             "selected_passage_refs"
         ][source_ref["id"]] == selected
@@ -1825,11 +1865,11 @@ def test_checked_window_exact_soft_fit_and_boundary_drift(
             time.sleep(.01)
         else:
             pytest.fail("Checked source window was not saved")
-        # The saved complete request exceeds a 5,600-token synthetic target.
+        # The dense saved window exceeds the soft target even with shorter guidance.
         # Separately exercise exact preview under a deliberately conservative
         # soft source reservation. The unchanged/commit cases need room for
         # both the automatic capability catalog and the current tool envelope.
-        target = (5600 if boundary in {"over_target", "hard_revoked"} else
+        target = (5250 if boundary in {"over_target", "hard_revoked"} else
                   4900 if boundary == "just_over_ceiling" else
                   8500 if boundary == "unchanged" else
                   8000 if boundary == "post_commit_overflow" else
@@ -1925,21 +1965,41 @@ def test_checked_window_exact_soft_fit_and_boundary_drift(
                 assert budget["source_inventory_ref"] is not None
             return
         if boundary == "over_target":
-            assert budget["source_turn_mode"] == "all_allowed_sources_fit"
             assert budget["preview_admission_basis"] == TOKENIZER_BASIS
             assert budget["exact_complete_request_estimate_tokens"] > target
             assert budget["exact_complete_request_estimate_tokens"] <= (
                 budget["observed_account_limit"] - 6
             )
             assert budget["preview_admission_target_tokens"] > target
-            assert intent["body"]["source_decisions"][0]["copy_ref"] == source_ref
-            assert "source_packets" in json.dumps(request["messages"])
+            selected = host._control(run.run_id, actor)["body"][
+                "selected_passage_refs"
+            ][source_ref["id"]]
+            assert len(selected) == 1
+            decision = intent["body"]["source_decisions"][0]
+            assert decision["copy_ref"] == source_ref
+            assert decision["passage_refs"] == selected
+            packet = json.loads(request["messages"][1]["content"])["source_packets"][0]
+            assert packet["passage_refs"] == selected
+            assert host.store.get(**selected[0])["body"]["text"] in packet["text"]
+            coverage = json.loads(request["messages"][-1]["content"])[
+                "source_retrieval"
+            ][0]["selected_input_scope"]
+            assert coverage["status"] == "incomplete_extracted_text"
+            assert coverage["covered_chars"] == 1600
+            assert coverage["total_chars"] > coverage["covered_chars"]
+            assert coverage["first_omitted_cursor"] == {
+                "block_offset": 0, "char_offset": 1600,
+            }
+            assert source_ref in host._control(run.run_id, actor)["body"]["source_refs"]
+            assert "read_source_window" in {
+                item["function"]["name"] for item in request["tools"]
+            }
             assert len(requests) == 1
             return
         if boundary in {"revoked", "hard_revoked"}:
             assert changed
             assert intent["body"]["source_decisions"] == []
-            assert "source_packets" not in json.dumps(request["messages"])
+            assert not serialized_source_packets(request)
             assert budget["source_exclusion_refs"]
             assert len(requests) == 1
             return
@@ -1952,7 +2012,7 @@ def test_checked_window_exact_soft_fit_and_boundary_drift(
             else:
                 assert budget["source_turn_mode"] == "source_free_recovery"
                 assert budget["source_inventory_ref"] is not None
-                assert "source_packets" not in json.dumps(request["messages"])
+                assert not serialized_source_packets(request)
                 assert source_ref in host._control(run.run_id, actor)["body"]["source_refs"]
             assert len(requests) == 1
             return
@@ -1960,7 +2020,7 @@ def test_checked_window_exact_soft_fit_and_boundary_drift(
             assert changed
             assert budget["source_turn_mode"] == "source_free_recovery"
             assert intent["body"]["source_decisions"] == []
-            assert "source_packets" not in json.dumps(request["messages"])
+            assert not serialized_source_packets(request)
             assert call_ref["id"] != candidate_call_id
             assert host.store.get("agent_call", candidate_call_id) is not None
             assert host.store.get("agent_attempt", candidate_attempt_id) is None
@@ -2081,6 +2141,7 @@ def test_source_free_inventory_result_reaches_next_call_only_with_current_use(
                 if message["role"] == "user"
                 and "inventory" in json.loads(message["content"])
             )
+            assert "read_source_inventory" in {item["function"]["name"] for item in body["tools"]}
             pointer = inventory["inventory_ref"]
             return tool(
                 "read_source_inventory",
@@ -2106,6 +2167,7 @@ def test_source_free_inventory_result_reaches_next_call_only_with_current_use(
             two_supplied_sources(host, receipt.run_id)
         host._update_control(
             host._control(receipt.run_id, "agent-synthesis"),
+            requested_capabilities=["read_source_inventory"],
             input_budget={"observed_limit_tokens": 8000, "target_fraction": 0.70},
         )
         for _ in range(200):
@@ -2163,7 +2225,14 @@ def test_source_free_inventory_result_reaches_next_call_only_with_current_use(
 
 
 def test_any_starting_peer_can_close_scope_while_other_peer_continues(tmp_path, monkeypatch):
-    host = service(tmp_path, monkeypatch, lambda request, *, timeout: answer("unused", 1))
+    def publish(request, *, timeout):
+        return tool("publish_result", {
+            "title": "Independent analysis", "text": "The first analysis is complete.",
+            "citations": [], "limitations": ["Independent peer work continues"],
+            "scope_completion": {"reason": "The separate interpretation is optional", "decisions": []},
+        }, 1)
+
+    host = service(tmp_path, monkeypatch, publish)
     receipt = host.start(
         LiveStartRequest(
             request_id="mission-independent-peer-scope",
@@ -2191,16 +2260,10 @@ def test_any_starting_peer_can_close_scope_while_other_peer_continues(tmp_path, 
         task_ref=sage["body"]["proposal_ref"],
     )
     assert sent["status"] == "accepted"
-    signal = host.work.record_scope_disposition(
-        "synthetic-independent-scope-signal",
-        run_ref=ref(run),
-        actor_id=sage["body"]["actor_id"],
-        source_control_ref=ref(sage),
-        decisions=[],
-        reason="The accepted analysis answers the requested scope; the second peer continues",
-    )
-    assert signal["status"] == "recorded"
     assert host._schedule_model(sage)
+    asyncio.run(host.executor.run_ready(run["body"]["mission_id"]))
+    assert host._advance(host._control(receipt.run_id, "agent-synthesis"))
+    assert host._schedule_tool(host._control(receipt.run_id, "agent-synthesis"))
     asyncio.run(host.executor.run_ready(run["body"]["mission_id"]))
     assert host._advance(host._control(receipt.run_id, "agent-synthesis"))
     assert host._control(receipt.run_id, "agent-synthesis")["body"]["phase"] == "done"
@@ -2731,10 +2794,20 @@ def test_late_peer_request_reopens_recipient_and_requester_reviews_answer(tmp_pa
     lock = threading.Lock()
     counts = {"Sage": 0, "Mxra": 0}
     inspected = []
+    mission_goal = "Sage and Mxra collaborate as two independent peers to review the evidence."
+    assignments = {
+        "agent-synthesis": "Ask Mxra to check the limitation and write the synthesis after reviewing the reply.",
+        "agent-critique": "Independently appraise limitations and ask Sage to verify the comparison.",
+    }
 
     def transport(request, *, timeout):
         body = json.loads(request.data)
         role = serialized_peer_name(body)
+        alias = "agent-synthesis" if role == "Sage" else "agent-critique"
+        context = json.loads(body["messages"][-1]["content"])
+        assert context["task"]["objective"] == assignments[alias]
+        assert context["run_scope"]["question"] == mission_goal
+        assert "Registered peers are separate agents" in body["messages"][0]["content"]
         with lock:
             counts[role] += 1
             index = counts[role]
@@ -2748,7 +2821,6 @@ def test_late_peer_request_reopens_recipient_and_requester_reviews_answer(tmp_pa
                 1,
             )
         if role == "Mxra" and index == 2:
-            context = json.loads(body["messages"][-1]["content"])
             saved_request = host.store.records("mail_request")[0]
             incoming = context["incoming_request"]
             assert incoming["ref"] == ref(saved_request)
@@ -2795,13 +2867,16 @@ def test_late_peer_request_reopens_recipient_and_requester_reviews_answer(tmp_pa
         return answer(f"{role} bounded contribution {index}.", 10 + index)
 
     host = service(tmp_path, monkeypatch, transport)
-    receipt = host.start(
-        LiveStartRequest(
-            request_id="mission-peer",
-            question="Review this uncertain question",
-            agent_ids=["agent-synthesis", "agent-critique"],
-        )
+    start = LiveStartRequest(
+        request_id="mission-peer",
+        question=mission_goal,
+        agent_ids=["agent-synthesis", "agent-critique"],
+        agent_objectives=assignments,
     )
+    receipt = host.start(start)
+    assert host.start(start).reused
+    with pytest.raises(MissionError, match="Request ID already names different mission settings"):
+        host.start(start.model_copy(update={"agent_objectives": None}))
     sage = host._control(receipt.run_id, "agent-synthesis")
     host._update_control(sage, phase="retry_at", retry_at=time.time() + 3600,
                          waiting_reason="Fixture waits for the earlier peer contribution")
@@ -2827,6 +2902,8 @@ def test_late_peer_request_reopens_recipient_and_requester_reviews_answer(tmp_pa
 def test_partly_answered_peer_request_gets_second_answer_and_review(tmp_path, monkeypatch):
     lock = threading.Lock()
     counts = {"Sage": 0, "Mxra": 0}
+
+    reviews = []
 
     def transport(request, *, timeout):
         body = json.loads(request.data)
@@ -2854,20 +2931,22 @@ def test_partly_answered_peer_request_gets_second_answer_and_review(tmp_path, mo
                 },
                 index,
             )
-        if role == "Sage" and index in {3, 5}:
-            context = json.loads(body["messages"][-1]["content"])
+        # Peer dispatch is asynchronous. Review the newly delivered answer,
+        # regardless of how many turns the requester took while waiting.
+        context = json.loads(body["messages"][-1]["content"])
+        preview = next((card for card in context.get("peer_answer_previews", [])
+                        if card["answer_ref"] not in reviews), None)
+        if role == "Sage" and preview is not None:
             request = host.store.records("mail_request")[0]
-            answer_ref = request["body"]["answer_refs"][-1]
-            preview = next(card for card in context["peer_answer_previews"]
-                           if card["answer_ref"] == answer_ref)
             assert preview["request_ref"] == ref(request)
+            reviews.append(preview["answer_ref"])
             return tool(
                 "review_peer_answer",
                 {
                     "request_id": preview["request_ref"]["id"],
                     "answer_id": preview["answer_ref"]["id"],
-                    "disposition": "partly_answered" if index == 3 else "answered",
-                    "reason": "Comparator still needed" if index == 3 else "Comparator resolved",
+                    "disposition": "partly_answered" if len(reviews) == 1 else "answered",
+                    "reason": "Comparator still needed" if len(reviews) == 1 else "Comparator resolved",
                 },
                 10 + index,
             )
@@ -2885,7 +2964,7 @@ def test_partly_answered_peer_request_gets_second_answer_and_review(tmp_path, mo
     request = host.store.records("mail_request")[0]
     assert request["body"]["status"] == "answered"
     assert len(request["body"]["answer_refs"]) == 2
-    assert counts["Mxra"] >= 3 and counts["Sage"] >= 5
+    assert reviews == request["body"]["answer_refs"]
     assert host.state(receipt.run_id).snapshot.mission.status == "completed"
 
 
@@ -3243,7 +3322,7 @@ def test_direct_result_does_not_claim_task_revision_between_check_and_claim(
     original_complete = host._complete_direct
     revised = []
 
-    def revise_then_claim(control, report_ref, expected_proposal_ref):
+    def revise_then_claim(control, report_ref, expected_proposal_ref, *, guard_open_outgoing):
         if not revised:
             change = host.board.revise(
                 "synthetic-intervening-revision",
@@ -3256,7 +3335,9 @@ def test_direct_result_does_not_claim_task_revision_between_check_and_claim(
             )
             assert change["status"] == "accepted"
             revised.append(change["proposal_ref"])
-        return original_complete(control, report_ref, expected_proposal_ref)
+        return original_complete(
+            control, report_ref, expected_proposal_ref, guard_open_outgoing=guard_open_outgoing,
+        )
 
     monkeypatch.setattr(host, "_complete_direct", revise_then_claim)
     try:

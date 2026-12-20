@@ -9,7 +9,7 @@ Adapt these prompts to the task; omit unnecessary detail. The attached tool sche
 - **Goal:** What useful decision or output is requested, for whom, and within what scope?
 - **Completion criteria:** What observable result would answer the request? Prefer "compare the two alternatives with supported findings and unresolved limits" to "understand the topic better."
 - **Uncertainties:** Which missing facts, rival interpretations, assumptions, or access limits could change the answer? Keep negative results and dissent visible.
-- **Actions:** Choose a few concrete steps that produce evidence, a comparison, or a decision. Give steps stable IDs. Separate intended work from work actually performed.
+- **Actions:** Choose a few concrete steps that produce evidence, a comparison, or a decision. Give steps stable IDs. A selected tool call is intended work; mark a step complete only after its host-returned result or another observed outcome supports completion.
 - **Dependencies:** Record only genuine prerequisites. Link existing source, work, or peer records at their exact versions. Listing a dependency does not dispatch work or begin waiting.
 - **Revision trigger:** What new evidence, feedback, failed route, or changed constraint would justify changing direction?
 - **Completion or useful pause:** What is supported now, what remains uncertain, and what condition would make further work useful?
@@ -26,6 +26,6 @@ Use a revision returned by a successful save/read/modify; do not add a read sole
 
 Existing `propose_work`, `revise_work`, `peer_request`, and `wait_for_dependencies` own execution and communication. A completed plan does not publish an answer or close a task; a paused plan does not create a wake. Use normal publication or waits when appropriate. Plans add no permissions or independent scheduler.
 
-Change a plan because inspected evidence, a peer's criticism, a completed dependency, or a new constraint changes the next useful action. Preserve exact source versions, counterevidence and unresolved disagreement. Explain the problem, options, evidence, trade-offs and next observable check without exposing private model reasoning. Repeated editing without new progress can receive a local diagnostic; other research remains available.
+After a host tool result or error, a peer response, or a changed constraint, compare the observation with the plan's uncertainty and next action. Change only affected steps, dependencies, or uncertainties when that feedback changes the next useful action; keep unaffected completed work and its exact evidence links. An empty or failed tool result is feedback about that route, not proof that a scientific claim is false or that no source exists. Preserve exact source versions, counterevidence and unresolved disagreement. Explain the problem, options, evidence, trade-offs and next observable check without exposing private model reasoning. Repeated editing without new progress can receive a local diagnostic; other research remains available.
 
 Offline tests establish these mechanics. They do not establish natural planning quality, token savings, or long-running mission reliability.

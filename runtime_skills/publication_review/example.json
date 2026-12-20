@@ -1,0 +1,24 @@
+{
+  "schema": "ora.runtime_skill.example.v1",
+  "synthetic": true,
+  "scenario": "A synthetic methods brief compares two trial abstracts and leaves a separate full-text review for later.",
+  "input": {
+    "task": "Compare two supplied 16-week results without claiming formal equivalence.",
+    "candidate_draft": "The two interventions were equivalent, and the first was superior to placebo.",
+    "citations": [
+      {"source_id": "synthetic-trial-a", "span_id": "abstract-results-a"},
+      {"source_id": "synthetic-trial-b", "span_id": "abstract-results-b"}
+    ],
+    "checked_passages": [
+      {"source_id": "synthetic-trial-a", "source_version": 1, "span_id": "abstract-results-a", "text": "The between-group difference was not statistically significant at 16 weeks."},
+      {"source_id": "synthetic-trial-b", "source_version": 1, "span_id": "abstract-results-b", "text": "The active-versus-placebo comparison did not reach the prespecified significance threshold."}
+    ],
+    "optional_work": "Full-text methods appraisal is a separate later task; no full text is currently supplied."
+  },
+  "illustrative_review": {
+    "unsupported": ["Nonsignificance does not establish equivalence.", "The supplied comparison does not establish superiority to placebo."],
+    "revision": "The abstracts report no detected 16-week difference in the stated comparison, with uncertainty about equivalence and placebo benefit.",
+    "scope_action": "Save the supported bounded brief and explicitly defer the separate full-text appraisal using its current control."
+  },
+  "execution_boundary": "The draft is a private working note. Exact passage delivery permits model-led review; only existing publication or deferral tools change accepted work. This example is not a measured model result or scientific certification."
+}

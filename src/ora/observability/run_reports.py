@@ -70,6 +70,11 @@ def _status(value: object) -> str:
     return value
 
 
+def _http_models(budget: dict) -> list[dict]:
+    return [row for row in budget["model_attempts"]
+            if row.get("state") != "pre_http_no_effect"]
+
+
 def _budget(path: Path) -> dict:
     budget = _json(path)
     if (budget.get("schema") != _BUDGET_SCHEMA
@@ -80,9 +85,25 @@ def _budget(path: Path) -> dict:
     for kind in ("model_attempts", "retrieval_attempts"):
         for index, row in enumerate(budget[kind], 1):
             if (not isinstance(row, dict) or row.get("number") != index
-                    or not isinstance(row.get("state"), str)
-                    or type(row.get("status")) is not int
-                    or not 100 <= row["status"] <= 599):
+                    or not isinstance(row.get("state"), str)):
+                raise StateError("Unsupported validation attempt shape")
+            if row["state"] == "pre_http_no_effect" and kind == "model_attempts":
+                receipt = row.get("no_effect_receipt")
+                if (row.get("status") is not None
+                        or row.get("actual_tokens") != 0
+                        or row.get("response_sha256") is not None
+                        or type(row.get("planned_tokens")) is not int
+                        or row["planned_tokens"] < 1
+                        or not isinstance(receipt, dict)
+                        or receipt != {
+                            "schema": "ora.private_pre_http_no_effect.v1",
+                            "request_sha256": row.get("request_sha256"),
+                            "opener_entered": False,
+                            "released_reservation_tokens": row["planned_tokens"],
+                        }):
+                    raise StateError("Local no-effect attempt lacks its exact receipt")
+            elif (type(row.get("status")) is not int
+                  or not 100 <= row["status"] <= 599):
                 raise StateError("Unsupported validation attempt shape")
             if kind == "model_attempts" and (
                 not isinstance(row.get("request_sha256"), str)
@@ -109,7 +130,7 @@ def _accounting(budget: dict) -> dict:
     if (type(budget.get("planned_tokens")) is not int
             or budget["planned_tokens"] < 0 or known + unknown != budget["planned_tokens"]):
         raise StateError("Natural continuation token accounting disagrees")
-    return {"model_http_attempts": len(attempts),
+    return {"model_http_attempts": len(_http_models(budget)),
             "retrieval_http_attempts": len(budget["retrieval_attempts"]),
             "known_model_tokens": known,
             "unknown_model_reservations": unknown,
@@ -154,8 +175,7 @@ def _finalize(*, case_dir: Path, kind: str, task_label: str, profile: str,
               segmented_controller: bool = False) -> dict:
     starts = [_time(item["started_at"]) for item in budgets]
     all_attempts = [row for budget in budgets
-                    for key in ("model_attempts", "retrieval_attempts")
-                    for row in budget[key]]
+                    for row in [*_http_models(budget), *budget["retrieval_attempts"]]]
     ends = [row.get("ended_at") for row in all_attempts]
     elapsed = (max(_time(value) for value in ends) - min(starts)
                if ends and all(value is not None for value in ends) else None)
@@ -164,7 +184,7 @@ def _finalize(*, case_dir: Path, kind: str, task_label: str, profile: str,
         raise StateError("Evaluation duration is shorter than its HTTP ledger window")
     durations = [_time(row["ended_at"]) - _time(row["started_at"])
                  for row in all_attempts if row.get("ended_at") is not None]
-    model_attempts = sorted((row for budget in budgets for row in budget["model_attempts"]),
+    model_attempts = sorted((row for budget in budgets for row in _http_models(budget)),
                             key=lambda row: row["started_at"])
     between_model_gap = (
         sum(max(0.0, _time(right["started_at"]) - _time(left["ended_at"]))
@@ -295,7 +315,7 @@ def _validate_segments(aggregate: dict, phase_budget: dict, observation: dict,
         raise StateError("Natural continuation controller segments are incomplete")
     latest = segments[-1]
     if (not isinstance(latest, dict)
-            or latest.get("model_attempts") != len(phase_budget["model_attempts"])
+            or latest.get("model_attempts") != len(_http_models(phase_budget))
             or latest.get("retrieval_attempts") != len(phase_budget["retrieval_attempts"])
             or latest.get("started_at") != phase_budget["started_at"]
             or latest.get("controller_elapsed_seconds")
@@ -316,7 +336,7 @@ def _validate_segments(aggregate: dict, phase_budget: dict, observation: dict,
             raise StateError("Natural continuation has an invalid controller segment")
         model_end = model_offset + segment["model_attempts"]
         retrieval_end = retrieval_offset + segment["retrieval_attempts"]
-        attempts = [*aggregate["model_attempts"][model_offset:model_end],
+        attempts = [*_http_models(aggregate)[model_offset:model_end],
                     *aggregate["retrieval_attempts"][retrieval_offset:retrieval_end]]
         if (len(attempts) != segment["model_attempts"] + segment["retrieval_attempts"]
                 or any(row.get("ended_at") is None
@@ -328,7 +348,7 @@ def _validate_segments(aggregate: dict, phase_budget: dict, observation: dict,
         model_offset, retrieval_offset = model_end, retrieval_end
         controller_sum += segment["controller_elapsed_seconds"]
         total_sum += segment["elapsed_seconds"]
-    if (model_offset != len(aggregate["model_attempts"])
+    if (model_offset != len(_http_models(aggregate))
             or retrieval_offset != len(aggregate["retrieval_attempts"])
             or abs(controller_sum - observation["controller_elapsed_seconds"]) > 1e-6
             or abs(total_sum - observation["elapsed_seconds"]) > 1e-6):
@@ -358,14 +378,14 @@ def _natural(case_dir: Path) -> dict:
         budget = _budget(case_dir / "cumulative-budget.json")
         if budget != combine_validation_ledgers(prior_budget, phase_budget):
             raise StateError("Natural continuation cumulative ledger disagrees")
-        prior_model_attempts = len(prior_budget["model_attempts"])
+        prior_model_attempts = len(_http_models(prior_budget))
         prior_timing = lineage.get("prior_timing")
         phase_accounting = observation.get("phase_accounting")
         cumulative_accounting = observation.get("cumulative_accounting")
         if (not isinstance(prior_timing, dict)
                 or not isinstance(phase_accounting, dict)
                 or not isinstance(cumulative_accounting, dict)
-                or observation.get("phase_model_attempts") != len(phase_budget["model_attempts"])
+                or observation.get("phase_model_attempts") != len(_http_models(phase_budget))
                 or observation.get("phase_retrieval_attempts")
                 != len(phase_budget["retrieval_attempts"])
                 or observation.get("settled_or_reserved_tokens") != budget.get("planned_tokens")
@@ -396,12 +416,28 @@ def _natural(case_dir: Path) -> dict:
     if (run is None or run["body"].get("question") != case.get("question")
             or observation.get("mission_status") != run["body"].get("status")):
         raise StateError("Natural case does not match its saved run")
+    no_effects = [row for row in budget["model_attempts"]
+                  if row.get("state") == "pre_http_no_effect"]
+    if no_effects:
+        markers = store.records("model_dispatch_attempt")
+        for row in no_effects:
+            matching = [marker["body"] for marker in markers
+                        if marker["body"].get("mission_id") == run["body"].get("mission_id")
+                        and marker["body"].get("request_sha256") == row["request_sha256"]
+                        and marker["body"].get("status") == "blocked_before_external_effect"]
+            intent_ref = matching[0].get("intent_ref") if len(matching) == 1 else None
+            intent = store.get(**intent_ref) if isinstance(intent_ref, dict) else None
+            if (len(matching) != 1
+                    or matching[0].get("receipt_ref") is not None
+                    or intent is None
+                    or intent["body"].get("request_sha256") != row["request_sha256"]):
+                raise StateError("Local no-effect report lacks its exact dispatch marker")
     evaluation = read_evaluation_observation(store, run_id)
     if (evaluation is None or evaluation["ledger_sha256"] != _hash(budget)
             or evaluation["outcome"] != observation.get("outcome")
-            or evaluation["model_http_attempts"] != len(budget["model_attempts"])
+            or evaluation["model_http_attempts"] != len(_http_models(budget))
             or evaluation["retrieval_http_attempts"] != len(budget["retrieval_attempts"])
-            or observation.get("model_attempts") != len(budget["model_attempts"])
+            or observation.get("model_attempts") != len(_http_models(budget))
             or observation.get("retrieval_attempts") != len(budget["retrieval_attempts"])):
         raise StateError("Natural case and exact validation ledger disagree")
     runner_total_elapsed, finalization_basis = _runner_timing(
@@ -442,7 +478,7 @@ def _natural(case_dir: Path) -> dict:
         return model_id, actor_id, evidence
 
     rows, captured = [], 0
-    for index, saved in enumerate(budget["model_attempts"], 1):
+    for index, saved in enumerate(_http_models(budget), 1):
         candidates = [(call, receipt) for call, receipt in available
                       if call["request_sha256"] == saved["request_sha256"]
                       and (saved.get("response_sha256") is None or receipt is not None

@@ -67,9 +67,10 @@ def test_roomy_keeps_policy_ref_while_tight_keeps_copy_status_and_scope(tmp_path
         "selected_input_scope": {
             "basis": "checked_passages_in_this_call_not_saved_windows",
             "status": "complete_extracted_text", "total_chars": 78,
+            "covered_chars": 78, "first_omitted_cursor": None,
         },
     }
-    assert PACKER_VERSION == "ora.working_context.packer.v95"
+    assert PACKER_VERSION == "ora.working_context.packer.v106"
 
 
 def test_revoked_unknown_and_divergent_policy_keep_current_ref(tmp_path):

@@ -1,8 +1,8 @@
 {
-  "registry_version": "1.2.0",
+  "registry_version": "1.4.0",
   "roles": {
     "path": "roles/roles.json",
-    "sha256": "9b020a62d28fcf8c03ee585e01e8ed32d23b089a03132f785c7c2bfccdfaf2fd"
+    "sha256": "dc88466a99ee99a7d9c3a9b28898e3e886b3ad31c56aa707ad7c929b8d524236"
   },
   "schema": "ora.runtime_skills.registry.v1",
   "skills": [
@@ -25,6 +25,16 @@
       "manifest": "runtime_skills/task_planning/manifest.json",
       "optional": true,
       "skill_id": "task-planning"
+    },
+    {
+      "manifest": "runtime_skills/publication_review/manifest.json",
+      "optional": true,
+      "skill_id": "publication-review"
+    },
+    {
+      "manifest": "runtime_skills/research_action_review/manifest.json",
+      "optional": true,
+      "skill_id": "research-action-review"
     }
   ]
 }

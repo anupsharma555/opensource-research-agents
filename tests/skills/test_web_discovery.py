@@ -19,11 +19,13 @@ def test_all_nine_roles_load_short_guidance_without_browser_capability():
     assert "general-web-discovery" in registry.skills
     for role_id in registry.roles:
         attempt = registry.start_skill_attempt(role_id, "general-web-discovery", role_id)
-        assert attempt.skill_version == "3.0.0"
+        assert attempt.skill_version == "3.0.1"
     concise = registry.render_instructions("general-web-discovery")
     rich = registry.render_instructions("general-web-discovery", "rich")
     assert len(concise.split()) <= 170
     assert len(rich.split()) > len(concise.split())
+    assert concise.index("## Choose a search route") < concise.index("## Coordinate and read results")
+    assert concise.index("## Coordinate and read results") < concise.index("## Verify candidates")
     assert "request `browser_search`" in concise
     assert "Honor no-external-search limits" in concise
     assert "not inspected evidence" in concise
@@ -49,9 +51,13 @@ def test_synthetic_example_links_only_a_separately_inspected_packet():
     assert result["semantic_support_status"] == "pending_independent_review"
 
 
-def test_saved_v1_and_v2_web_skill_pins_keep_archived_instructions():
+def test_saved_web_skill_pins_keep_exact_archived_instructions():
     current = load_registry(ROOT, {"source_read_by_id", "study_appraisal"})
-    for version, folder in (("1.0.0", "v1"), ("2.0.0", "v2")):
+    for version, folder in (
+        ("1.0.0", "v1"),
+        ("2.0.0", "v2"),
+        ("3.0.0", "revisions/2026-11-11-v3.0.0"),
+    ):
         archived = ROOT / "runtime_skills" / "general_web_discovery" / folder
         manifest = json.loads((archived / "manifest.json").read_text(encoding="utf-8"))
         skill = SkillDefinition(
@@ -66,4 +72,7 @@ def test_saved_v1_and_v2_web_skill_pins_keep_archived_instructions():
         assert selected.skills["general-web-discovery"].version == version
         assert selected.render_instructions("general-web-discovery") == (
             archived / "CONCISE.md"
+        ).read_text(encoding="utf-8")
+        assert selected.render_instructions("general-web-discovery", "rich") == (
+            archived / "RICH.md"
         ).read_text(encoding="utf-8")

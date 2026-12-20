@@ -1796,6 +1796,7 @@ class CapacityScheduler:
         def save(tx):
             record = tx.get(QUOTA, scope)
             previous = record["body"] if record else {}
+            previous_token_limit = _saved_token_limit(tx, previous)
             source_operation = tx.get(OPERATION, source_operation_id) if source_operation_id else None
             source_attempt_count = (
                 len(source_operation["body"]["attempts"])
@@ -1841,6 +1842,21 @@ class CapacityScheduler:
                 "external_headroom": "observed_snapshot",
             }
             quota = tx.put(QUOTA, scope, body, expected_version=record["version"] if record else 0)
+            if (previous_token_limit is not None and token_limit is not None
+                    and token_limit > previous_token_limit):
+                # A larger observed window can make a queued call ready before
+                # its old quota wake. Recheck only that scope's quota waits;
+                # retry and provider holds retain their own wake times.
+                current_time = self.store.clock()
+                for waiting in _heads(tx, OPERATION):
+                    item = waiting["body"]
+                    if (item["phase"] == "waiting" and item["wait_reason"] == "quota"
+                            and scope in item["quota_scopes"]
+                            and item["wake_at"] is not None
+                            and item["wake_at"] > current_time):
+                        tx.put(OPERATION, waiting["id"], {
+                            **item, "wake_at": current_time,
+                        }, expected_version=waiting["version"])
             self._record_inherited_quota_tx(
                 tx, scope, source_operation_id, quota,
                 inherited_constraint, observation_id,

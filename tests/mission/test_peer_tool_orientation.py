@@ -86,7 +86,7 @@ def test_actual_peer_request_names_registered_alias_and_deferred_invitation(
             assert "A fully delivered question has no hidden suffix" in instructions
             assert "without rereading it" in instructions
             assert "review_peer_answer and exact IDs" in instructions
-            assert "Check pending asks, answers and source coverage" in instructions
+            assert "Your assignment still applies after you answer a peer" in instructions
             functions = {item["function"]["name"]: item["function"]
                          for item in prepared["tools"]}
             assert {"peer_request", "publish_result"} <= functions.keys()
@@ -147,8 +147,8 @@ def test_saved_old_configuration_and_request_survive_new_instruction_revision(
         raise AssertionError("Preparation must not dispatch")
 
     mission_service = importlib.import_module("ora.mission.service")
-    current_guidance = mission_service.CALLABILITY_GUIDANCE
-    monkeypatch.setattr(mission_service, "CALLABILITY_GUIDANCE", "Historical callability guidance.")
+    current_guidance = mission_service.STRUCTURED_TOOL_GUIDANCE
+    monkeypatch.setattr(mission_service, "STRUCTURED_TOOL_GUIDANCE", "Historical callability guidance.")
     host = service(tmp_path, monkeypatch, no_transport)
     try:
         run = host.start(LiveStartRequest(
@@ -166,7 +166,7 @@ def test_saved_old_configuration_and_request_survive_new_instruction_revision(
         assert packet["messages"][0]["content"] == old_instructions
         assert "Historical callability guidance." in old_instructions
 
-        monkeypatch.setattr(mission_service, "CALLABILITY_GUIDANCE", current_guidance)
+        monkeypatch.setattr(mission_service, "STRUCTURED_TOOL_GUIDANCE", current_guidance)
         refreshed = host._configuration(host._control(run.run_id, "agent-synthesis"))
         assert refreshed["id"] != old["id"]
         assert refreshed["body"]["previous_configuration_id"] == old["id"]
@@ -295,7 +295,7 @@ def test_larger_registered_roster_stays_within_small_orientation_budget(
 
     host = service(tmp_path, monkeypatch, no_transport)
     try:
-        aliases = list(host.role_choices)[:9]
+        aliases = [key for key in host.role_choices if key not in {"agent-baxt", "agent-neat"}][:9]
         assert len(aliases) == 9
         run = host.start(LiveStartRequest(
             request_id="larger-peer-orientation", question="Compare synthetic methods",
@@ -354,7 +354,7 @@ def test_omitted_registered_peer_is_recovered_from_paged_board_result(
 
     host = service(tmp_path, monkeypatch, no_transport)
     try:
-        aliases = list(host.role_choices)[:9]
+        aliases = [key for key in host.role_choices if key not in {"agent-baxt", "agent-neat"}][:9]
         run = host.start(LiveStartRequest(
             request_id="paged-peer-roster", question="Compare synthetic methods",
             agent_ids=aliases,

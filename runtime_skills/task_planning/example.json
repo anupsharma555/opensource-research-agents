@@ -26,11 +26,12 @@
     "pause": "Wait on the existing peer request; no plan-refresh calls are needed."
   },
   "illustrative_revision": {
-    "changed_evidence": "The peer agrees about the absent comparator but dissents on whether residual evidence is sufficient.",
+    "observed_feedback": "The synthetic host-delivered peer reply agrees about the absent comparator but dissents on whether residual evidence is sufficient.",
+    "affected_plan_change": "Revise the uncertainty and next comparison step while retaining the completed methods check and its source link.",
     "decision": "Retain the dissent and report an association with the design limitation; make further causal appraisal an explicit follow-up if useful.",
     "completion": "A qualified answer distinguishes the observed change from the unsupported causal claim."
   },
-  "execution_boundary": "save_plan creates, modify_plan makes revision-checked targeted edits, and read_plan recovers checkpoints; existing work, peer and wait tools own execution.",
+  "execution_boundary": "A pending peer request and a selected tool are planned work, not executed findings. Only observed host results support a completed step; save_plan creates, modify_plan makes revision-checked targeted edits, and read_plan recovers checkpoints. Existing work, peer and wait tools own execution.",
   "optional_template": {
     "use": "Adapt only useful fields; simple tasks may skip planning.",
     "goal": "State the requested decision and scope.",

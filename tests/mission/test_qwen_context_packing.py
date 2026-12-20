@@ -17,6 +17,7 @@ from ora.models.token_estimate import (
     QWEN_SURROGATE_BASIS,
     QWEN_TEMPLATE_BASIS,
     QWEN_TEMPLATE_LOW_BASIS,
+    QWEN_TEMPLATE_NONE_BASIS,
     TOKENIZER_BASIS,
     estimate_qwen_context_tokens,
     estimate_request_tokens,
@@ -38,26 +39,33 @@ def test_qwen_fragment_counter_rejects_mixed_or_noncanonical_units():
     assert _context_counter_for_request_basis(QWEN_TEMPLATE_LOW_BASIS, QWEN_MODEL)(
         value
     ) == estimate_qwen_context_tokens(value, reasoning_effort="low")
+    assert _context_counter_for_request_basis(QWEN_TEMPLATE_NONE_BASIS, QWEN_MODEL)(
+        value
+    ) == estimate_qwen_context_tokens(value, reasoning_effort="none")
     with pytest.raises(StateConflict, match="selected estimate basis"):
         _context_counter_for_request_basis(TOKENIZER_BASIS, QWEN_MODEL)
     with pytest.raises(StateConflict, match="canonical messages"):
         counter('[ {"role": "user", "content": "Synthetic bounded question"} ]')
 
 
-def test_low_qwen_saved_request_uses_native_basis_without_changing_source_bytes(
-    tmp_path, monkeypatch,
+@pytest.mark.parametrize(("effort", "basis"), [
+    ("low", QWEN_TEMPLATE_LOW_BASIS),
+    ("none", QWEN_TEMPLATE_NONE_BASIS),
+])
+def test_qwen_saved_request_uses_native_effort_basis_without_changing_source_bytes(
+    tmp_path, monkeypatch, effort, basis,
 ):
     host = service(tmp_path, monkeypatch, lambda *_a, **_kw: (_ for _ in ()).throw(
         AssertionError("Low Qwen preparation must not dispatch a model")))
     try:
         source_text = "SYNTHETIC_LOW_QWEN_SOURCE: checked comparison at week eight."
         run = host.start(LiveStartRequest(
-            request_id="qwen-low-native-source-packing",
+            request_id=f"qwen-{effort}-native-source-packing",
             question="Assess the supplied synthetic comparison and its limits.",
             evidence_text=source_text,
             agent_ids=["agent-synthesis"],
             agent_models={"agent-synthesis": {
-                "model": QWEN_MODEL, "reasoning_effort": "low",
+                "model": QWEN_MODEL, "reasoning_effort": effort,
                 "max_completion_tokens": 960,
             }},
         ))
@@ -72,9 +80,9 @@ def test_low_qwen_saved_request_uses_native_basis_without_changing_source_bytes(
         packet = json.loads(raw)
         budget = host.store.get("mission_call_budget", call["id"])["body"]
         estimate = estimate_request_tokens(raw)
-        assert packet["reasoning_effort"] == "low"
+        assert packet["reasoning_effort"] == effort
         assert packet["reasoning_format"] == "parsed"
-        assert estimate.basis == QWEN_TEMPLATE_LOW_BASIS
+        assert estimate.basis == basis
         assert budget["estimate_basis"] == estimate.basis
         assert budget["request_stage_token_estimate"]["final_input_tokens"] == (
             estimate.tokens
@@ -85,7 +93,7 @@ def test_low_qwen_saved_request_uses_native_basis_without_changing_source_bytes(
         assert sum(stage["marginal_tokens"] for stage in budget[
             "request_stage_token_estimate"
         ]["stages"]) == estimate.tokens
-        assert estimate_request_tokens(raw, basis=QWEN_TEMPLATE_LOW_BASIS) == estimate
+        assert estimate_request_tokens(raw, basis=basis) == estimate
         source_packets = [source for message in packet["messages"]
                           if message["role"] == "user" and message["content"].startswith("{")
                           for source in json.loads(message["content"]).get(

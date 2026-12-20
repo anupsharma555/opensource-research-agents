@@ -10,7 +10,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from ora.models.provider_limits import TTL_SECONDS, ProviderLimitCache
+from ora.models.provider_limits import (
+    TTL_SECONDS,
+    ProviderLimitCache,
+    verified_saved_combined_admission,
+)
 from ora.state.store import StateStore
 
 
@@ -22,17 +26,27 @@ def _receipt(root, *, at=None, limit=8000, profile="synthetic-profile", quota="s
              endpoint="https://example.invalid/chat", model="synthetic/model",
              intent_profile=None, request_sha=None, status="failed", http_status=413,
              intent_changes=None, receipt_changes=None, input_limit=None,
-             input_requested=None, local_input=6980):
+             input_requested=None, local_input=6980,
+             combined_requested=None, request_model=None):
     stamp = time.time() if at is None else at
     store = StateStore(root, clock=lambda: stamp)
-    payload = b'{"synthetic_task":"private material must not enter limit cache"}'
+    payload = (json.dumps({"model": model if request_model is None else request_model,
+                           "stream": False, "reasoning_effort": "medium",
+                           "max_completion_tokens": 8192,
+                           "synthetic_task": "private material must not enter limit cache"}).encode()
+               if combined_requested is not None else
+               b'{"synthetic_task":"private material must not enter limit cache"}')
     blob = store.put_blob(payload)
     error_blob = store.put_blob(json.dumps({"provider_error": {
         "type": "tokens", "code": "rate_limit_exceeded",
         "message": (f"Request too large for model `{model}` in organization "
                     f"`synthetic-private` on input tokens per minute (ITPM): "
-                    f"Limit {input_limit}, Requested {input_requested}, try later."),
-    }}).encode()) if input_limit is not None else None
+                    f"Limit {input_limit}, Requested {input_requested}, try later."
+                    if input_limit is not None else
+                    f"Request too large for model `{model}` in organization "
+                    f"`synthetic-private` on tokens per minute (TPM): "
+                    f"Limit {limit}, Requested {combined_requested}, try later."),
+    }}).encode()) if input_limit is not None or combined_requested is not None else None
     sha = hashlib.sha256(payload).hexdigest()
     lineage = {"mission_id": "synthetic-mission", "task_id": "synthetic-task",
                "attempt_id": "synthetic-attempt"}
@@ -61,6 +75,13 @@ def _receipt(root, *, at=None, limit=8000, profile="synthetic-profile", quota="s
         }
         if error_blob is not None:
             receipt_body.update({"blob": error_blob, "error_kind": "http_error"})
+        if combined_requested is not None:
+            receipt_body["token_measurement"] = {
+                "local_input_estimate": local_input,
+                "provider_admission_scope": "combined_tokens_per_minute",
+                "provider_admission_tokens": combined_requested,
+                "provider_admission_limit_tokens": limit,
+            }
         receipt_body.update(receipt_changes or {})
         receipt = tx.put("model_response_receipt", "receipt-one", receipt_body)
         if error_blob is not None:
@@ -90,6 +111,102 @@ def test_verified_limit_crosses_isolated_stores_without_request_material(tmp_pat
     assert b"synthetic_task" not in cache.path.read_bytes()
     assert b"private material" not in cache.path.read_bytes()
     assert cache.path.stat().st_mode & 0o777 == 0o600
+
+
+def test_verified_combined_413_binds_admission_gap_to_exact_model_and_request(tmp_path):
+    store, receipt, scope = _receipt(
+        tmp_path / "combined", model="synthetic/oss", local_input=7703,
+        combined_requested=8149,
+    )
+    observed = verified_saved_combined_admission(store, receipt)
+    assert observed is not None
+    assert observed["scope"] == scope
+    assert observed["observed_limit_tokens"] == 8000
+    assert observed["provider_admission_tokens"] == 8149
+    assert observed["combined_admission_overhead_tokens"] == 446
+    assert observed["max_completion_tokens"] == 8192
+    assert observed["reasoning_effort"] == "medium"
+    assert "synthetic-private" not in str(observed)
+
+
+@pytest.mark.parametrize("changes", [
+    {"request_model": "different/model"},
+    {"receipt_changes": {"token_measurement": {
+        "local_input_estimate": 7703,
+        "provider_admission_scope": "input_tokens_per_minute",
+        "provider_admission_tokens": 8149,
+        "provider_admission_limit_tokens": 8000,
+    }}},
+    {"receipt_changes": {"rate_headers": {"x-ratelimit-limit-tokens": "9000"}}},
+])
+def test_verified_combined_413_rejects_unmatched_or_tampered_binding(tmp_path, changes):
+    store, receipt, _scope = _receipt(
+        tmp_path / "combined-bad", model="synthetic/oss", local_input=7703,
+        combined_requested=8149, **changes,
+    )
+    assert verified_saved_combined_admission(store, receipt) is None
+
+
+def test_combined_admission_hint_survives_newer_success_for_same_model_settings(tmp_path):
+    now = time.time()
+    failed, failed_ref, scope = _receipt(
+        tmp_path / "failed-combined", at=now - 40,
+        model="synthetic/oss", local_input=7703, combined_requested=8149,
+    )
+    success, success_ref, _ = _receipt(
+        tmp_path / "newer-success", at=now - 10,
+        model="synthetic/oss", status="complete", http_status=200,
+    )
+    cache = ProviderLimitCache(tmp_path / "cache")
+    first = cache.record(failed, failed_ref)
+    assert len(first["combined_admission_hints"]) == 1
+    hint = first["combined_admission_hints"][0]
+    assert hint["combined_admission_overhead_tokens"] == 446
+    assert hint["max_completion_tokens"] == 8192
+    assert hint["reasoning_effort"] == "medium"
+    later = cache.record(success, success_ref)
+    assert later["receipt_ref"] == success_ref
+    assert later["combined_admission_hints"][0]["receipt_ref"] == failed_ref
+    assert cache.latest({**scope, "credential_profile": "other-profile"}) is None
+    assert cache.latest({**scope, "model": "other/model"}) is None
+    assert b"synthetic-private" not in cache.path.read_bytes()
+
+
+def test_tampered_combined_admission_hint_fails_closed(tmp_path):
+    source, receipt, scope = _receipt(
+        tmp_path / "source-combined", model="synthetic/oss",
+        local_input=7703, combined_requested=8149,
+    )
+    cache = ProviderLimitCache(tmp_path / "cache")
+    assert cache.record(source, receipt)["combined_admission_hints"]
+    with sqlite3.connect(cache.path) as db:
+        db.execute("UPDATE combined_admission_observations SET max_completion_tokens=4096")
+    assert cache.latest(scope) is None
+
+
+def test_legacy_combined_header_backfills_before_newer_success(tmp_path):
+    now = time.time()
+    failed, failed_ref, scope = _receipt(
+        tmp_path / "legacy-combined", at=now - 40,
+        model="synthetic/oss", local_input=7703, combined_requested=8149,
+    )
+    cache = ProviderLimitCache(tmp_path / "cache")
+    cache.record(failed, failed_ref)
+    with sqlite3.connect(cache.path) as db:
+        db.execute("DELETE FROM combined_admission_observations")
+    legacy = cache.latest(scope)
+    assert legacy["combined_admission_hints"][0]["receipt_ref"] == failed_ref
+    success, success_ref, _ = _receipt(
+        tmp_path / "newer-success", at=now - 10,
+        model="synthetic/oss", status="complete", http_status=200,
+    )
+    promoted = cache.record(success, success_ref)
+    assert promoted["receipt_ref"] == success_ref
+    assert promoted["combined_admission_hints"][0]["receipt_ref"] == failed_ref
+    with sqlite3.connect(cache.path) as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM combined_admission_observations"
+        ).fetchone()[0] == 1
 
 
 def test_newer_higher_limit_wins_and_old_observation_cannot_regress(tmp_path):

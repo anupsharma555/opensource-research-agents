@@ -179,8 +179,11 @@ def test_token_cap_resume_rejects_inconsistent_local_denial(
         _resume(tmp_path, bad, request)
 
 
+@pytest.mark.parametrize("invited_shared_proposal,nonowner_sender", [
+    (False, False), (True, False), (True, True),
+])
 def test_later_token_cap_keeps_inherited_unknown_and_two_peer_denials(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, invited_shared_proposal, nonowner_sender,
 ) -> None:
     source, request, _policy = _stopped_observation(
         tmp_path, monkeypatch, prior_calls=2, uncertain_on_last=True,
@@ -244,7 +247,7 @@ def test_later_token_cap_keeps_inherited_unknown_and_two_peer_denials(
     peer_sha = hashlib.sha256(encoded).hexdigest()
     peer_input = estimate_request_tokens(encoded).tokens
     actor_id = "synthetic-peer-actor"
-    task_id = "synthetic-peer-task"
+    task_id = proposal["id"] if invited_shared_proposal else "synthetic-peer-task"
     call_id = "synthetic-peer-call"
     configuration_id = "synthetic-peer-configuration"
     configuration_ref = {"kind": "agent_configuration",
@@ -255,18 +258,58 @@ def test_later_token_cap_keeps_inherited_unknown_and_two_peer_denials(
 
     def add_peer(tx):
         run_body = dict(run["body"])
-        run_body["agent_ids"] = ["agent-synthesis", "agent-critique"]
-        run_body["profile"] = {**run_body["profile"],
-                               "agentIds": ["agent-synthesis", "agent-critique"]}
+        if not invited_shared_proposal:
+            run_body["agent_ids"] = ["agent-synthesis", "agent-critique"]
+            run_body["profile"] = {**run_body["profile"],
+                                   "agentIds": ["agent-synthesis", "agent-critique"]}
         tx.put("mission_run", run_id, run_body, expected_version=run["version"])
         tx.put("agent_instance", actor_id, {
-            **instance["body"], "display_name": "Synthetic second peer",
+            **instance["body"], "display_name": "Synthetic invited peer",
             "role_id": "independent_methods_reviewer_critic",
         })
-        tx.put("board_proposal", task_id, {
-            **proposal["body"],
-            "actor_ref": {"kind": "agent_instance", "id": actor_id, "version": 1},
-        })
+        if invited_shared_proposal:
+            sender_ref = ref(instance)
+            prerequisite_ref = ref(control)
+            if nonowner_sender:
+                sender_id = "synthetic-inviting-contributor"
+                sender_ref = {"kind": "agent_instance", "id": sender_id,
+                              "version": 1}
+                tx.put("agent_instance", sender_id, {
+                    **instance["body"], "display_name": "Synthetic contributor",
+                    "role_id": "independent_methods_reviewer_critic",
+                })
+                own_invitation = tx.put("board_invitation", "synthetic-contributor-invitation", {
+                    "mission_id": run["body"]["mission_id"],
+                    "sender_ref": ref(instance), "recipient_ref": sender_ref,
+                    "proposal_ref": ref(proposal), "status": "accepted",
+                    "prerequisite_refs": [ref(control)],
+                    "objective": "Contribute to the synthetic work",
+                    "expected_artifact": "A source-linked check",
+                })
+                sender_control = tx.put("mission_task_control", "synthetic-contributor-control", {
+                    **control["body"], "actor_id": sender_id,
+                    "alias": "agent-critique", "task_id": task_id,
+                    "proposal_ref": ref(proposal),
+                    "control_type": "research_work", "phase": "ready_model",
+                    "call_ref": None, "work_id": None,
+                    "invitation_ref": ref(own_invitation),
+                })
+                prerequisite_ref = ref(sender_control)
+            tx.put("board_invitation", "synthetic-peer-invitation", {
+                "mission_id": run["body"]["mission_id"],
+                "sender_ref": sender_ref,
+                "recipient_ref": {"kind": "agent_instance", "id": actor_id,
+                                  "version": 1},
+                "proposal_ref": ref(proposal),
+                "prerequisite_refs": [prerequisite_ref],
+                "status": "accepted", "objective": "Review the synthetic work",
+                "expected_artifact": "A source-linked peer check",
+            })
+        else:
+            tx.put("board_proposal", task_id, {
+                **proposal["body"],
+                "actor_ref": {"kind": "agent_instance", "id": actor_id, "version": 1},
+            })
         peer_config = {**configuration["body"], "instance_id": actor_id}
         peer_config["configuration_sha256"] = hashlib.sha256(canonical({
             key: value for key, value in peer_config.items()
@@ -315,6 +358,10 @@ def test_later_token_cap_keeps_inherited_unknown_and_two_peer_denials(
         control_body = {**control["body"], "actor_id": actor_id,
                         "alias": "agent-critique", "task_id": task_id,
                         "call_ref": call_ref, "phase": "ready_model", "work_id": None,
+                        "control_type": "research_work",
+                        "invitation_ref": ({"kind": "board_invitation",
+                                            "id": "synthetic-peer-invitation", "version": 1}
+                                           if invited_shared_proposal else None),
                         "proposal_ref": {"kind": "board_proposal",
                                          "id": task_id, "version": 1},
                         "origin_proposal_ref": {"kind": "board_proposal",
@@ -328,7 +375,8 @@ def test_later_token_cap_keeps_inherited_unknown_and_two_peer_denials(
         store.transact("add-synthetic-blocked-peer", {}, add_peer)
     finally:
         store.clock = original_clock
-    request = {**request, "agent_ids": ["agent-synthesis", "agent-critique"]}
+    if not invited_shared_proposal:
+        request = {**request, "agent_ids": ["agent-synthesis", "agent-critique"]}
     source_digest = runner._state_digest(phase2 / "state")
 
     def resume(case):
@@ -367,6 +415,36 @@ def test_later_token_cap_keeps_inherited_unknown_and_two_peer_denials(
     ledger_path.write_text(json.dumps(ledger))
     with pytest.raises(ValueError):
         resume(bad_reservation)
+
+    if invited_shared_proposal:
+        tamper_cases = [
+            ("unaccepted", {"status": "offered"}),
+            ("wrong_recipient", {"recipient_ref": ref(instance)}),
+            ("wrong_proposal", {"proposal_ref": {"kind": "board_proposal",
+                                                  "id": "foreign-task", "version": 1}}),
+        ]
+        if nonowner_sender:
+            tamper_cases.extend([
+                ("forged_sender", {"sender_ref": ref(instance)}),
+                ("forged_prerequisite", {"prerequisite_refs": [ref(control)]}),
+            ])
+        for tamper, update in tamper_cases:
+            bad_invite = tmp_path / ".local/search-validation" / f"synthetic-{tamper}-invite"
+            shutil.copytree(phase2, bad_invite, symlinks=True)
+            with sqlite3.connect(bad_invite / "state/state.sqlite3") as db:
+                row = db.execute(
+                    "SELECT body FROM records WHERE kind='board_invitation' "
+                    "AND id='synthetic-peer-invitation' AND version=1"
+                ).fetchone()
+                assert row is not None
+                body = {**json.loads(row[0]), **update}
+                db.execute(
+                    "UPDATE records SET body=? WHERE kind='board_invitation' "
+                    "AND id='synthetic-peer-invitation' AND version=1",
+                    (canonical(body),),
+                )
+            with pytest.raises(ValueError):
+                resume(bad_invite)
 
 
 def test_two_serial_clean_token_caps_bind_each_denial_to_its_own_phase(

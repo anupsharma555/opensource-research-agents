@@ -10,8 +10,7 @@ import json
 
 from ora.contracts.models import LiveStartRequest
 from ora.mission.source_context import working_source_selection_state
-from ora.state.store import canonical
-from tests.mission.test_service import answer, drain, service, tool
+from tests.mission.test_service import answer, drain, serialized_source_packets, service, tool
 
 
 def _source_notice(request: dict) -> dict:
@@ -116,7 +115,7 @@ def test_inventory_version_is_not_working_source_expected_version(tmp_path, monk
         second_notice = _source_notice(requests[2])
         assert second_notice["source_context_mode"] == "source_free_recovery"
         assert second_notice["reason"] == "exact_source_text_exceeds_allowance"
-        assert "source_packets" not in canonical(requests[2])
+        assert not serialized_source_packets(requests[2])
         assert stale["status"] == "rejected"
         assert stale["working_sources_expected_version"] == 1
         assert stale["working_sources_ref"] == accepted["working_sources_ref"]

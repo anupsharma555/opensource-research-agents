@@ -18,7 +18,7 @@ PARALLEL_PAGEABLE_TOOLS = frozenset({"read_research_activity", "retain_evidence"
 NUMERIC_PAGEABLE_TOOLS = frozenset(EXTENDED_ANALYSIS_TOOL_SCHEMAS)
 PAGEABLE_TOOLS = (frozenset({
     "read_note", "read_plan", "search_notes", "board_read", "list_optional_work",
-    "discover_capabilities",
+    "discover_capabilities", "prepare_draft_review", "read_system_memory",
 }) | PARALLEL_PAGEABLE_TOOLS | NUMERIC_PAGEABLE_TOOLS)
 WEB_PAGEABLE_TOOLS = frozenset({"search_web", "read_search_results", "cancel_search"})
 SCHOLARLY_PAGEABLE_TOOLS = frozenset({"search_scholarly"})

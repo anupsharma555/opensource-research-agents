@@ -78,6 +78,34 @@ def _operation_exists(store: StateStore, operation_id: str) -> bool:
         db.close()
 
 
+def _operation_result(store: StateStore, operation_id: str) -> dict | None:
+    """Read an exact prior local result without resubmitting changed role defaults."""
+    db = store._connect()
+    try:
+        row = db.execute("SELECT result FROM operations WHERE id=?", (operation_id,)).fetchone()
+        result = json.loads(row["result"]) if row else None
+        if result is not None and not isinstance(result, dict):
+            raise WorkError("Saved actor registration result is invalid")
+        return result
+    finally:
+        db.close()
+
+
+def _legacy_invited_registration_results(store: StateStore) -> list[dict]:
+    """Find old per-invitation registrations, including a stopped pre-offer one."""
+    db = store._connect()
+    try:
+        rows = db.execute(
+            "SELECT result FROM operations WHERE id>=? AND id<?",
+            ("mission-invited-actor:", "mission-invited-actor;"),
+        ).fetchall()
+        return [value for row in rows if isinstance(
+            value := json.loads(row["result"]), dict,
+        )]
+    finally:
+        db.close()
+
+
 class MissionWork:
     """Thin mission authority and control layer around ProposalBoard."""
 
@@ -472,13 +500,102 @@ class MissionWork:
             ):
                 raise WorkError("Requested recipient has no registered actor")
             return actor, True
-        suffix = hashlib.sha256(invitation_id.encode()).hexdigest()[:8]
+
+        def checked_optional(actor: dict | None) -> dict:
+            if (
+                actor is None
+                or actor["body"].get("mission_id") != run["body"]["mission_id"]
+                or actor["body"].get("run_id") != run["id"]
+                or actor["body"].get("role_id") != role_id
+                or actor["body"].get("kind") != "role"
+            ):
+                raise WorkError("Saved invited recipient has a different run or role")
+            return actor
+
+        def current_successor(actor: dict) -> dict:
+            # A deliberate registry replacement affects new work only.
+            seen = {actor["id"]}
+            instances = _all(self.store, "agent_instance")
+            while True:
+                successors = [item for item in instances
+                              if item["body"].get("predecessor_id") == actor["id"]
+                              and item["body"].get("run_id") == run["id"]]
+                if not successors:
+                    return actor
+                if len(successors) != 1 or successors[0]["id"] in seen:
+                    raise WorkError("Invited actor replacement is ambiguous")
+                actor = checked_optional(successors[0])
+                seen.add(actor["id"])
+
+        # A saved offer owns its original recipient even when an older run has
+        # several historical actors for this role. Never rebind that record.
+        invitation = self.store.get("board_invitation", invitation_id)
+        if invitation is not None:
+            if invitation["body"].get("mission_id") != run["body"]["mission_id"]:
+                raise WorkError("Saved invitation belongs to another mission")
+            return checked_optional(self.store.get(**invitation["body"]["recipient_ref"])), False
+
+        # Recover a legacy registration that stopped before its offer was saved.
+        legacy_actor = _operation_result(
+            self.store, f"mission-invited-actor:{invitation_id}",
+        )
+        if legacy_actor is not None:
+            actor = self.store.get("agent_instance", legacy_actor.get("id"), 1)
+            if actor != legacy_actor:
+                raise WorkError("Saved invited actor registration changed")
+            return checked_optional(actor), False
+
+        # Existing optional controls are the durable alias-to-actor link for
+        # older runs. Prefer an actor that actually participated over an orphan
+        # registration. Later offers never alter earlier invitations/reports.
+        actor_ids = {
+            item["body"]["actor_id"]
+            for item in _all(self.store, "mission_task_control")
+            if item["body"].get("run_id") == run["id"]
+            and item["body"].get("alias") == recipient_alias
+            and item["body"].get("requested_participant") is False
+        }
+        if actor_ids:
+            actors = [checked_optional(self.store.get("agent_instance", actor_id, 1))
+                      for actor_id in actor_ids]
+            actor = min(actors, key=lambda item: (item["created_at"], item["id"]))
+            return current_successor(actor), False
+
+        stable_actor = _operation_result(
+            self.store, f"mission-invited-role:{run['id']}:{recipient_alias}",
+        )
+        if stable_actor is not None:
+            actor = self.store.get("agent_instance", stable_actor.get("id"), 1)
+            if actor != stable_actor:
+                raise WorkError("Saved invited actor registration changed")
+            return current_successor(checked_optional(actor)), False
+
+        # Only when no actor has joined this alias, inspect old per-invitation
+        # registrations that may have stopped before their offer was saved.
+        if sum(choice[1] == role_id for choice in self.role_choices.values()) == 1:
+            orphan_ids = {
+                item["id"] for item in _legacy_invited_registration_results(self.store)
+                if item.get("kind") == "agent_instance"
+                and isinstance(item.get("body"), dict)
+                and item["body"].get("mission_id") == run["body"]["mission_id"]
+                and item["body"].get("run_id") == run["id"]
+                and item["body"].get("role_id") == role_id
+                and item["body"].get("kind") == "role"
+            }
+            if orphan_ids:
+                actors = [checked_optional(self.store.get("agent_instance", actor_id, 1))
+                          for actor_id in orphan_ids]
+                actor = min(actors, key=lambda item: (item["created_at"], item["id"]))
+                return current_successor(actor), False
+
+        # Concurrent first offers for one role share this exact registration.
+        suffix = hashlib.sha256(f"{run['id']}:{recipient_alias}".encode()).hexdigest()[:12]
         actor = self.registry.register(
-            f"mission-invited-actor:{invitation_id}",
+            f"mission-invited-role:{run['id']}:{recipient_alias}",
             mission_id=run["body"]["mission_id"],
             run_id=run["id"],
             role_id=role_id,
-            display_name=f"{name[:60]} (invited {suffix})",
+            display_name=f"{name[:50]} (invited {suffix})",
         )
         return actor, False
 

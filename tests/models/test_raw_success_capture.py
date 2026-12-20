@@ -18,6 +18,11 @@ from tests.models.test_session import ROOT, URL, response, select, setup
 RAW_ONLY = "PRIVATE_RAW_RESPONSE_MARKER"
 
 
+@pytest.fixture(autouse=True)
+def offline_credentials(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "synthetic-token")
+
+
 def _raw_response() -> bytes:
     payload = json.loads(response())
     payload["raw_only_marker"] = RAW_ONLY

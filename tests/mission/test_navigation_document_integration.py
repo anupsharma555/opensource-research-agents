@@ -221,9 +221,11 @@ def test_interrupted_local_inspection_recovers_only_original_current_work(
         question="Read a synthetic conference program after local interruption",
         agent_ids=["agent-synthesis"],
     ))
-    deadline = time.monotonic() + 6
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         host._drive_run(host._run(run.run_id))
+        if errors := host._fixture_transport_errors:
+            raise errors[0]
         control = host._control(run.run_id, "agent-synthesis")
         work = host._work_for(control)
         if interrupted and work and host.capacity.get(

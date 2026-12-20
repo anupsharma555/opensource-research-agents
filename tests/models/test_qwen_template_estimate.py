@@ -124,7 +124,45 @@ def test_low_basis_renders_pinned_low_directive_and_preserves_medium_replay(tmp_
         tokens.estimate_request_tokens(medium_raw, basis=tokens.QWEN_TEMPLATE_LOW_BASIS)
 
 
-@pytest.mark.parametrize("effort", ["none", "high"])
+def test_none_basis_uses_pinned_non_thinking_template_and_strict_replay(tmp_path):
+    from jinja2 import Environment
+    from tokenizers import Tokenizer
+
+    body = prepared_body(tmp_path, messages=history(), reasoning_effort="none")
+    raw = canonical(body).encode()
+    before = deepcopy(body)
+    estimate = tokens.estimate_request_tokens(raw)
+    assert estimate.basis == tokens.QWEN_TEMPLATE_NONE_BASIS
+    assert estimate.asset_sha256 == tokens.QWEN_ASSET_SHA256
+    assert estimate.fallback_reason is None
+    assert tokens.estimate_request_tokens(
+        raw, basis=tokens.QWEN_TEMPLATE_NONE_BASIS,
+    ) == estimate
+    assert tokens.estimate_qwen_stage_tokens(body) == estimate.tokens
+    assert body == before and canonical(body).encode() == raw
+
+    template = Environment(autoescape=False).from_string(
+        tokens.QWEN_TEMPLATE_PATH.read_text(),
+    )
+    tokenizer = Tokenizer.from_str(tokens.QWEN_TOKENIZER_PATH.read_text())
+    rendered = template.render(
+        messages=tokens._qwen_template_messages(body["messages"]),
+        tools=tokens._qwen_template_tools(body["tools"]),
+        add_generation_prompt=True, enable_thinking=False,
+        reasoning_effort=None, raise_exception=lambda reason: (_ for _ in ()).throw(
+            ValueError(reason)
+        ), add_vision_id=False, preserve_thinking=False,
+    )
+    assert rendered.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert estimate.tokens == len(tokenizer.encode(
+        rendered, add_special_tokens=False,
+    ).ids)
+    for basis in (tokens.QWEN_TEMPLATE_BASIS, tokens.QWEN_TEMPLATE_LOW_BASIS):
+        with pytest.raises(tokens.TokenEstimateUnavailable, match="unsupported_settings"):
+            tokens.estimate_request_tokens(raw, basis=basis)
+
+
+@pytest.mark.parametrize("effort", ["high"])
 def test_other_qwen_efforts_keep_explicit_surrogate_fallback(tmp_path, effort):
     body = prepared_body(tmp_path, messages=history(), reasoning_effort=effort)
     raw = canonical(body).encode()
@@ -148,19 +186,27 @@ def test_nfc_normalization_matches_official_tokenizer_for_decomposed_user_text(t
     )
 
 
-def test_old_surrogate_and_final_schema_fallback_remain_explicit(tmp_path):
+@pytest.mark.parametrize(("effort", "native_basis"), [
+    ("medium", tokens.QWEN_TEMPLATE_BASIS),
+    ("none", tokens.QWEN_TEMPLATE_NONE_BASIS),
+])
+def test_old_surrogate_and_final_schema_fallback_remain_explicit(
+    tmp_path, effort, native_basis,
+):
     body = prepared_body(tmp_path, messages=history())
     raw = canonical(body).encode()
     old = tokens.estimate_request_tokens(raw, basis=tokens.QWEN_SURROGATE_BASIS)
     assert old.tokens == len(raw) + 128 * (len(body["messages"]) + len(body["tools"]) + 1)
     assert old.asset_sha256 is None
-    final = prepared_body(tmp_path, messages=history(), phase="final")
+    final = prepared_body(
+        tmp_path, messages=history(), phase="final", reasoning_effort=effort,
+    )
     final_raw = canonical(final).encode()
     fallback = tokens.estimate_request_tokens(final_raw)
     assert fallback.basis == tokens.QWEN_SURROGATE_BASIS
     assert fallback.fallback_reason == "qwen_template_unsupported_settings"
     with pytest.raises(tokens.TokenEstimateUnavailable, match="unsupported_settings"):
-        tokens.estimate_request_tokens(final_raw, basis=tokens.QWEN_TEMPLATE_BASIS)
+        tokens.estimate_request_tokens(final_raw, basis=native_basis)
 
 
 def test_missing_asset_or_bad_tool_arguments_fail_closed_for_new_basis(tmp_path, monkeypatch):
@@ -168,6 +214,9 @@ def test_missing_asset_or_bad_tool_arguments_fail_closed_for_new_basis(tmp_path,
     raw = canonical(body).encode()
     low_raw = canonical(prepared_body(
         tmp_path, messages=history(), reasoning_effort="low",
+    )).encode()
+    none_raw = canonical(prepared_body(
+        tmp_path, messages=history(), reasoning_effort="none",
     )).encode()
     monkeypatch.setattr(tokens, "QWEN_TOKENIZER_PATH", tmp_path / "missing-tokenizer.json")
     auto = tokens.estimate_request_tokens(raw)
@@ -178,6 +227,9 @@ def test_missing_asset_or_bad_tool_arguments_fail_closed_for_new_basis(tmp_path,
     assert tokens.estimate_request_tokens(low_raw).fallback_reason == "qwen_asset_missing"
     with pytest.raises(tokens.TokenEstimateUnavailable, match="qwen_asset_missing"):
         tokens.estimate_request_tokens(low_raw, basis=tokens.QWEN_TEMPLATE_LOW_BASIS)
+    assert tokens.estimate_request_tokens(none_raw).fallback_reason == "qwen_asset_missing"
+    with pytest.raises(tokens.TokenEstimateUnavailable, match="qwen_asset_missing"):
+        tokens.estimate_request_tokens(none_raw, basis=tokens.QWEN_TEMPLATE_NONE_BASIS)
     monkeypatch.undo()
     bad = deepcopy(body)
     bad["messages"][2]["tool_calls"][0]["function"]["arguments"] = '{"key":"a","key":"b"}'

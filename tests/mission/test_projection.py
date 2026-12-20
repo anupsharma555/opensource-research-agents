@@ -544,6 +544,63 @@ def test_followup_target_is_parent_input_and_new_events_change_snapshot(tmp_path
     assert len(list(host.store.blobs.root.iterdir())) == objects_after
 
 
+def test_followup_later_local_source_is_not_mistaken_for_parent_source(tmp_path, monkeypatch):
+    calls = []
+
+    def transport(request, *, timeout):
+        calls.append(request)
+        return answer("Synthetic parent finding.", len(calls))
+
+    host = service(tmp_path, monkeypatch, transport)
+    try:
+        parent = host.start(LiveStartRequest(
+            request_id="later-local-source-parent", question="Summarize a synthetic finding",
+            agent_ids=["agent-synthesis"],
+        ))
+        drain(host, parent.run_id)
+        parent_snapshot = host.state(parent.run_id).snapshot
+        assert parent_snapshot.artifacts and not parent_snapshot.sources
+        child = host.followup(LiveFollowupRequest(
+            request_id="later-local-source-child", parent_run_id=parent.run_id,
+            parent_snapshot_id=parent_snapshot.snapshot_id,
+            target_id=parent_snapshot.artifacts[0].id,
+            target_version=parent_snapshot.artifacts[0].version,
+            question="Review the parent finding with new synthetic evidence",
+            agent_ids=["agent-critique"],
+        ))
+        run = host._run(child.run_id)
+        assert not host.store.get("mission_run", child.run_id, 1)["body"]["source_refs"]
+        local_source = host._supplied_source({
+            **run, "body": {**run["body"], "profile": {
+                **run["body"]["profile"],
+                "evidenceText": "A newly supplied synthetic follow-up observation.",
+            }},
+        })
+        control = host._control(child.run_id, "agent-critique")
+
+        def link(tx):
+            current_run = tx.get("mission_run", child.run_id)
+            current_control = tx.get("mission_task_control", control["id"])
+            assert current_run == run and current_control == control
+            tx.put("mission_run", child.run_id,
+                   {**run["body"], "source_refs": [local_source]},
+                   expected_version=run["version"])
+            tx.put("mission_task_control", control["id"],
+                   {**control["body"], "source_refs": [local_source]},
+                   expected_version=control["version"])
+            return {"linked_source_ref": local_source}
+
+        host.store.transact("link-later-local-source", {}, link,
+                            mission_id=run["body"]["mission_id"])
+        host._refresh_snapshot(child.run_id)
+        current = host.state(child.run_id).snapshot
+        assert [item.copy_reference.id for item in current.inspection.sources] == [local_source["id"]]
+        assert [item.origin for item in current.inspection.sources] == ["supplied"]
+        assert len(calls) == 1  # Projection never requested another model response.
+    finally:
+        host.close()
+
+
 def test_unopened_discovery_hit_is_inspectable_without_becoming_evidence(tmp_path, monkeypatch):
     host = service(tmp_path, monkeypatch, lambda request, *, timeout: answer("No call needed.", 1))
     receipt = host.start(

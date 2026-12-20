@@ -1983,6 +1983,12 @@ class ConcurrentExecutor:
                         "board_claim_release": "pending_expiry",
                     }
                 return {"work_id": spec.work_id, "status": state["phase"]}
+            if result.disposition == "invalid_model_tool_call" and (
+                spec.kind, spec.handler_id, spec.handler_version
+            ) == ("model", "mission-model", "1"):
+                return self._observe_or_unknown(
+                    spec, cap["generation"], fence, result, "invalid_model_tool_call",
+                )
             if result.disposition in {
                 "temporary_no_effect", "terminal_no_effect", "terminal", "uncertain",
             }:

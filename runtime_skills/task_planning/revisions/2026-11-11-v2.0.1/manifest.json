@@ -1,0 +1,26 @@
+{
+  "schema": "ora.runtime_skill.v1",
+  "skill_id": "task-planning",
+  "version": "2.0.1",
+  "instruction_only": true,
+  "purpose": "Keep goals, evidence and next actions aligned during complex work using an optional plan template and focused revisions.",
+  "trigger": "Use when uncertainty, multiple next actions, or coordination makes a saved plan useful; simple questions may finish directly.",
+  "input_contract": "Assigned host task context, inspected evidence, peer feedback, and current checkpoint; attached plan tools own the canonical content schema.",
+  "output_contract": "Optional planning template and intent; save_plan creates, modify_plan edits, and read_plan retrieves canonical versioned checkpoints.",
+  "failure_handling": "Preserve useful findings and limitations if planning is unavailable; inspect current revisions after stale rejection, respect ownership, and use existing work and dependency tools.",
+  "required_capabilities": [],
+  "instruction_variants": {
+    "concise": {
+      "path": "runtime_skills/task_planning/CONCISE.md",
+      "sha256": "6efbb40e159234f87b2864dd3186a1fe4ac3a89ce5c8cd9e88f671839531044a"
+    },
+    "rich": {
+      "path": "runtime_skills/task_planning/RICH.md",
+      "sha256": "3dcc53bc911465c93682450149840a1805cc41d57820ddf92294e28c3b11ef6d"
+    }
+  },
+  "example": {
+    "path": "runtime_skills/task_planning/example.json",
+    "sha256": "a8224c37aa8066f57adfbbdf71592bce4c1caab4694951da74ed05865efd074b"
+  }
+}

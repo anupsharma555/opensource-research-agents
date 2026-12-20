@@ -21,26 +21,27 @@ def _request(request_id="model-bindings", *, selected=None, choices=None):
     )
 
 
-def test_low_effort_is_a_qwen_only_new_run_choice():
-    qwen = _request("qwen-low-binding", choices={
-        "agent-synthesis": {"model": QWEN_MODEL, "reasoning_effort": "low"},
+@pytest.mark.parametrize("effort", ["none", "low"])
+def test_non_default_effort_is_a_qwen_only_new_run_choice(effort):
+    qwen = _request(f"qwen-{effort}-binding", choices={
+        "agent-synthesis": {"model": QWEN_MODEL, "reasoning_effort": effort},
     })
-    assert qwen.agent_models["agent-synthesis"].reasoning_effort == "low"
+    assert qwen.agent_models["agent-synthesis"].reasoning_effort == effort
     assert make_agent_model_bindings(
         ["agent-synthesis"], {"agent-synthesis": {
-            "model": QWEN_MODEL, "reasoningEffort": "low",
+            "model": QWEN_MODEL, "reasoningEffort": effort,
         }},
-    )["agent-synthesis"]["reasoningEffort"] == "low"
+    )["agent-synthesis"]["reasoningEffort"] == effort
     with pytest.raises(ValidationError, match="GPT-OSS agent choice"):
-        _request("gpt-low-rejected", choices={
+        _request(f"gpt-{effort}-rejected", choices={
             "agent-synthesis": {
-                "model": GPT_OSS_MODEL, "reasoning_effort": "low",
+                "model": GPT_OSS_MODEL, "reasoning_effort": effort,
             },
         })
     with pytest.raises(ValueError, match="unsupported"):
         make_agent_model_bindings(
             ["agent-synthesis"], {"agent-synthesis": {
-                "model": GPT_OSS_MODEL, "reasoningEffort": "low",
+                "model": GPT_OSS_MODEL, "reasoningEffort": effort,
             }},
         )
 
@@ -54,7 +55,9 @@ def test_start_pins_each_alias_and_serializes_distinct_model_requests(tmp_path, 
         run_id = host.start(request).run_id
         run = host._run(run_id)["body"]
         assert run["agent_model_binding_version"] == 1
-        assert set(run["profile"]["agentModelBindings"]) == set(host.role_choices)
+        assert set(run["profile"]["agentModelBindings"]) == (
+            set(host.role_choices) - {"agent-neat"}
+        )
         assert run["profile"]["agentModelBindings"]["agent-synthesis"] == {
             "model": GPT_OSS_MODEL, "reasoningEffort": "medium", "maxCompletionTokens": 8192,
         }
@@ -152,6 +155,9 @@ def test_reopen_uses_saved_bindings_after_defaults_change(tmp_path, monkeypatch)
     try:
         run_id = host.start(request).run_id
         original = host._run(run_id)["body"]["profile"]["agentModelBindings"]
+        assert "credentialProfile" not in host._run(run_id)["body"]["profile"][
+            "agentModels"
+        ]["agent-critique"]
     finally:
         host.close()
     monkeypatch.setattr(service_module, "DEFAULT_REASONING_EFFORT", "high")
@@ -248,6 +254,9 @@ def test_prior_call_rejects_reasoning_binding_drift(tmp_path, monkeypatch):
 @pytest.mark.parametrize("choice", [
     {"model": "unknown/model"},
     {"model": QWEN_MODEL, "max_completion_tokens": 16385},
+    {"model": QWEN_MODEL, "reasoning_effort": "minimal"},
+    {"model": "gemini-3.5-flash-lite", "reasoning_effort": "none"},
+    {"model": GPT_OSS_MODEL, "reasoning_effort": "none"},
     {"model": GPT_OSS_MODEL, "reasoning_effort": "low"},
 ])
 def test_wire_rejects_unsupported_model_choice(choice):

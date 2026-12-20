@@ -1,0 +1,118 @@
+<section id="@@ROOT@@" class="os-eval-flow">
+  <header class="os-eval-header">
+    <h2>@@TITLE@@</h2>
+    <p>@@TASK@@</p>
+    @@TRACKING@@
+    <p class="os-eval-status text-small">@@SUMMARY@@</p>
+  </header>
+  <div class="viz-controls os-eval-tabs" role="group" aria-label="Evaluation view">
+    @@BUTTONS@@
+  </div>
+  <div class="os-eval-panels" aria-live="polite">@@PANELS@@</div>
+</section>
+<style>
+  .os-eval-flow { display: grid; gap: 1rem; color: var(--foreground); overflow-wrap: anywhere; }
+  .os-eval-flow [hidden] { display: none !important; }
+  .os-eval-header { display: grid; gap: .35rem; }
+  .os-eval-tracking { margin: 0; padding: 0; list-style: none; }
+  .os-eval-panels > section { display: grid; gap: .9rem; border-block-start: 1px solid var(--border); padding-block-start: .85rem; }
+  .os-eval-brief-background, .os-eval-brief-conditions {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+    gap: .55rem 1.15rem;
+  }
+  .os-eval-brief-background > section { align-content: start; }
+  .os-eval-brief-conditions > section {
+    align-content: start; border-block-start: 1px solid var(--border); padding-block-start: .55rem;
+  }
+  .os-eval-flow [data-eval-panel="brief"] > section { max-inline-size: 78ch; }
+  .os-eval-brief-prediction { margin-block-start: .15rem; }
+  @supports (grid-template-rows: subgrid) {
+    .os-eval-brief-conditions > section { grid-row: span 3; grid-template-rows: subgrid; }
+    .os-eval-cases[data-aligned] > .os-eval-case {
+      display: grid; grid-template-rows: subgrid; grid-row: span calc(var(--os-eval-step-count) + 2);
+    }
+    .os-eval-cases[data-aligned] .os-eval-steps {
+      display: grid; grid-template-rows: subgrid; grid-row: span var(--os-eval-step-count);
+    }
+  }
+  .os-eval-input-text { white-space: pre-wrap; }
+  .os-eval-pass-list { display: grid; gap: .3rem; margin: 0; padding: 0; list-style: none; }
+  .os-eval-pass-list li { display: grid; grid-template-columns: auto 1fr; gap: .5em; }
+  .os-eval-identity { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: .5rem .85rem; margin: 0; }
+  .os-eval-identity dt, .os-eval-tool-kind { color: var(--muted-foreground); }
+  .os-eval-identity dd { margin: 0; }
+  .os-eval-roster { width: 100%; table-layout: fixed; text-align: start; }
+  .os-eval-roster th { width: 32%; text-align: start; }
+  .os-eval-roster th, .os-eval-roster td { vertical-align: top; overflow-wrap: anywhere; }
+  .os-eval-panels section section { display: grid; gap: .3rem; }
+  .os-eval-facts { display: grid; gap: .35rem; margin: 0; }
+  .os-eval-facts dt { font-weight: 500; }
+  .os-eval-facts dd { margin: 0; }
+  .os-eval-tools ul { display: grid; gap: .5rem; margin-block: .45rem 0; padding-inline-start: 1rem; }
+  .os-eval-tools code { white-space: normal; }
+  .os-eval-tool-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .45rem; }
+  .os-eval-tool-kind[data-tool-kind] { display: inline-flex; align-items: center; gap: .35em; }
+  .os-eval-tool-kind::before {
+    content: ""; inline-size: .6em; block-size: .6em; border-radius: 50%;
+    background: var(--tool-kind-color, var(--muted-foreground));
+  }
+  .os-eval-tool-kind[data-tool-kind="expected"] { --tool-kind-color: var(--green); }
+  .os-eval-tool-kind[data-tool-kind="conditional"] { --tool-kind-color: var(--purple); }
+  .os-eval-tool-kind[data-tool-kind="excluded"] { --tool-kind-color: var(--black, var(--foreground)); }
+  .os-eval-tool-when { margin-block-start: .1rem; }
+  .os-eval-flow .text-small { color: var(--muted-foreground); }
+  .os-eval-tabs { display: flex; flex-wrap: wrap; gap: .35rem; }
+  .os-eval-handoffs { margin-block-end: .75rem; }
+  .os-eval-handoffs ul { display: grid; gap: .45rem; margin: 0; padding: 0; list-style: none; }
+  .os-eval-cases { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr)); gap: .35rem 1.2rem; }
+  .os-eval-case { min-width: 0; }
+  .os-eval-case > p { margin-block: .2rem .5rem; }
+  .os-eval-steps { margin: 0; padding: 0; list-style: none; }
+  .os-eval-step { position: relative; margin-inline-start: .37rem; padding: 0 0 .35rem 1.05rem; border-inline-start: 1px solid var(--border); }
+  .os-eval-step:last-child { border-color: transparent; padding-bottom: 0; }
+  .os-eval-step::before { content: ""; position: absolute; inset: .36rem auto auto -.28rem; width: .5rem; height: .5rem; border-radius: 50%; background: var(--step-color, var(--blue)); }
+  .os-eval-title { display: flex; gap: .25rem .5rem; flex-wrap: wrap; align-items: baseline; }
+  .os-eval-title strong { font-weight: 500; }
+  .os-eval-status-key { display: flex; flex-wrap: wrap; gap: .45rem 1rem; }
+  .os-eval-status-key span { display: inline-flex; align-items: center; gap: .35rem; }
+  .os-eval-status-key span::before { content: ""; inline-size: .52rem; block-size: .52rem; border-radius: 50%; background: var(--step-color); }
+  .os-eval-flow[data-view="results"] .os-eval-step-status {
+    color: var(--foreground); border-radius: .25rem; padding-inline: .3rem;
+    background: color-mix(in srgb, var(--step-color) 14%, transparent);
+  }
+  .os-eval-detail { margin-block-start: .2rem; }
+  .os-eval-detail p { margin-block-start: .25rem; }
+  .os-eval-activity { display: grid; gap: .65rem; margin-block: .4rem; }
+  .os-eval-activity h4 { font: inherit; font-weight: 500; margin: 0; }
+  .os-eval-activity ul { display: grid; gap: .35rem; margin: .15rem 0 0; padding-inline-start: 1.2rem; }
+  .os-eval-activity li p { margin-block-start: .12rem; white-space: pre-line; }
+  .os-eval-result { margin-block-start: .2rem; }
+  .os-eval-flow[data-view="results"] [data-status] { --step-color: var(--muted-foreground); }
+  .os-eval-flow[data-view="results"] [data-status="verified"] { --step-color: var(--green); }
+  .os-eval-flow[data-view="results"] [data-status="failed"] { --step-color: var(--red); }
+  .os-eval-flow[data-view="results"] [data-status="partial"] { --step-color: var(--yellow); }
+  .os-eval-flow[data-view="results"] [data-status="waiting"],
+  .os-eval-flow[data-view="results"] [data-status="inconclusive"] { --step-color: var(--orange); }
+  .os-eval-control { border-block-start: 1px solid var(--border); padding-block-start: .65rem; }
+</style>
+<script>
+(() => {
+  const root = document.getElementById("@@ROOT@@");
+  const buttons = root.querySelectorAll("[data-mode]");
+  const panels = root.querySelectorAll("[data-eval-panel]");
+  const results = root.querySelectorAll("[data-result]");
+  const plans = root.querySelectorAll("[data-plan]");
+  for (const button of buttons) {
+    button.addEventListener("click", () => {
+      const mode = button.dataset.mode;
+      const viewingResults = mode === "results";
+      const panel = mode === "plan" || viewingResults ? "workflow" : mode;
+      root.dataset.view = mode;
+      for (const item of buttons) item.setAttribute("aria-pressed", String(item === button));
+      for (const item of panels) item.hidden = item.dataset.evalPanel !== panel;
+      for (const item of results) item.hidden = !viewingResults;
+      for (const item of plans) item.hidden = viewingResults;
+    });
+  }
+})();
+</script>

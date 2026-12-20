@@ -870,20 +870,55 @@ class LiveAgentModelChoice(WireModel):
                     {"type": "null"},
                 ],
             }}},
+        }, {
+            "if": {"properties": {"model": {"const": "qwen/qwen3.8-27b"}}, "required": ["model"]},
+            "then": {"properties": {
+                "reasoningEffort": {"enum": ["none", "low", "medium", "high", None]},
+                "maxCompletionTokens": {"maximum": 16384},
+            }},
+        }, {
+            "if": {"properties": {"model": {"const": "gemini-3.5-flash-lite"}}, "required": ["model"]},
+            "then": {"properties": {
+                "reasoningEffort": {"enum": ["minimal", "low", "medium", "high", None]},
+            }},
+        }, {
+            "if": {"properties": {"provider": {"const": "openrouter"}}, "required": ["provider"]},
+            "then": {"properties": {
+                "model": {"const": "openai/gpt-oss-120b"},
+                "reasoningEffort": {"enum": ["medium", None]},
+                "credentialProfile": {"enum": ["primary", None]},
+                "maxCompletionTokens": {"maximum": 10000},
+            }},
         }],
     })
 
-    model: Literal["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
-    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    model: Literal["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "gemini-3.5-flash-lite"]
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] | None = None
     max_completion_tokens: Annotated[int, Field(strict=True, ge=1, le=65536)] | None = None
+    credential_profile: Literal["primary", "backup"] | None = None
+    provider: Literal["openrouter"] | None = Field(
+        default=None, description="Opt this actor into the pinned OpenRouter GPT-OSS route.",
+    )
 
     @model_validator(mode="after")
     def selected_output_limit(self):
-        if self.model == "openai/gpt-oss-120b" and self.reasoning_effort == "low":
+        if self.provider == "openrouter" and (
+            self.model != "openai/gpt-oss-120b" or self.reasoning_effort not in {None, "medium"}
+            or self.credential_profile not in {None, "primary"}
+            or (self.max_completion_tokens or 0) > 10000
+        ):
+            raise ValueError("OpenRouter requires GPT-OSS, medium reasoning and the Primary route")
+        if self.model == "openai/gpt-oss-120b" and self.reasoning_effort not in {
+            None, "medium", "high",
+        }:
             raise ValueError("GPT-OSS agent choice supports medium or high reasoning")
-        if self.model == "qwen/qwen3.8-27b" and self.max_completion_tokens is not None \
-                and self.max_completion_tokens > 16384:
-            raise ValueError("Qwen output limit cannot exceed 16384 tokens")
+        if self.model == "qwen/qwen3.8-27b":
+            if self.reasoning_effort == "minimal":
+                raise ValueError("Qwen reasoning uses none, low, medium or high")
+            if self.max_completion_tokens is not None and self.max_completion_tokens > 16384:
+                raise ValueError("Qwen output limit cannot exceed 16384 tokens")
+        if self.model == "gemini-3.5-flash-lite" and self.reasoning_effort == "none":
+            raise ValueError("Gemini thinking uses minimal, low, medium or high")
         return self
 
 
@@ -894,7 +929,12 @@ class LiveStartRequest(WireModel):
     evidence_text: str = ""
     agent_ids: list[Identifier] = Field(min_length=1)
     required_agent_ids: list[Identifier] = Field(default_factory=list)
+    agent_objectives: dict[Identifier, Text] | None = Field(
+        default=None,
+        description="Optional starting task objectives keyed by selected agent ID. The question is the shared mission objective.",
+    )
     agent_models: dict[Identifier, LiveAgentModelChoice] | None = None
+    actor_routes: bool = False
     credential_profile: Literal["primary", "backup"] | None = None
     allow_vision: bool = Field(default=False, description="Explicitly permit auxiliary Groq Qwen figure-reading calls using this run's selected credential profile.")
 
@@ -904,6 +944,11 @@ class LiveStartRequest(WireModel):
             self.required_agent_ids
         ) - set(self.agent_ids):
             raise ValueError("requiredAgentIds must be distinct starting agentIds")
+        if self.agent_objectives:
+            if set(self.agent_objectives) - set(self.agent_ids):
+                raise ValueError("agentObjectives must refer to starting agentIds")
+            if any(not objective.strip() for objective in self.agent_objectives.values()):
+                raise ValueError("agentObjectives must be nonblank")
         return self
 
 

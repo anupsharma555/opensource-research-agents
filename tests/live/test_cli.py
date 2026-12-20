@@ -14,6 +14,36 @@ import pytest
 from ora.live import cli
 
 
+def test_mission_serve_can_select_an_explicit_shared_lesson_store(tmp_path, monkeypatch):
+    import ora.mission
+    import ora.observability.config
+
+    parser = argparse.ArgumentParser()
+    cli.configure(parser)
+    mission_dir = tmp_path / "mission"
+    memory_dir = tmp_path / "shared-lessons"
+    args = parser.parse_args([
+        "serve", "--runtime", "mission", "--state-dir", str(mission_dir),
+        "--system-memory-dir", str(memory_dir),
+    ])
+    captured = {}
+
+    def fake_host(root, state_dir, **kwargs):
+        captured.update(root=root, state_dir=state_dir, **kwargs)
+        return object()
+
+    monkeypatch.setattr(ora.mission, "MissionService", fake_host)
+    monkeypatch.setattr(ora.observability.config, "runtime_export_config", lambda _: None)
+    cli._create_host(tmp_path, mission_dir, args)
+    assert captured["state_dir"] == mission_dir
+    assert captured["system_memory_store"].root == memory_dir.resolve()
+    assert memory_dir.is_dir()
+
+    args.system_memory_dir = None
+    cli._create_host(tmp_path, mission_dir, args)
+    assert captured["system_memory_store"] is None
+
+
 def test_native_viewer_receives_session_url_without_provider_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

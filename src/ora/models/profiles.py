@@ -5,6 +5,8 @@ from __future__ import annotations
 from ora.credentials import validate_selection
 from ora.live.provider import MODEL as GPT_OSS_MODEL
 
+from .gemini_profiles import GEMINI_MODEL
+
 QWEN_MODEL = "qwen/qwen3.8-27b"
 SUPPORTED_MODELS = frozenset({GPT_OSS_MODEL, QWEN_MODEL})
 QWEN_REASONING_EFFORTS = frozenset({"none", "default", "low", "medium", "high"})
@@ -41,4 +43,9 @@ def supported_reasoning(model_id: str, reasoning: dict) -> bool:
         return (set(reasoning) == {"reasoning_effort", "reasoning_format"}
                 and reasoning.get("reasoning_effort") in QWEN_REASONING_EFFORTS
                 and reasoning.get("reasoning_format") == "parsed")
+    if model_id == GEMINI_MODEL:
+        return (set(reasoning) == {"reasoning_effort"}
+                and reasoning.get("reasoning_effort") in {
+                    "minimal", "low", "medium", "high",
+                })
     return False

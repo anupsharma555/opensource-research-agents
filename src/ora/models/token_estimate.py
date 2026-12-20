@@ -29,9 +29,11 @@ TOKENIZER_BASIS_V1 = "ora.o200k_harmony_ordinary_canonical_json_plus128.v1"
 TOKENIZER_BASIS_V2 = "ora.o200k_harmony_ordinary_canonical_json.v2"
 TOKENIZER_BASIS_V3 = "ora.o200k_harmony_ordinary_canonical_json.v3"
 TOKENIZER_BASIS = "ora.o200k_harmony_ordinary_canonical_json.v4"
+OPENROUTER_BASIS = "ora.openrouter_o200k_native_json_plus_chat_margin.v1"
 QWEN_SURROGATE_BASIS = "ora.qwen38_27b_utf8_bytes_plus128_per_item_surrogate.v1"
 QWEN_TEMPLATE_BASIS = "ora.qwen38_27b_official_chat_template_tokenizers.v1"
 QWEN_TEMPLATE_LOW_BASIS = "ora.qwen38_27b_official_chat_template_low_tokenizers.v1"
+QWEN_TEMPLATE_NONE_BASIS = "ora.qwen38_27b_official_chat_template_none_tokenizers.v1"
 QWEN_TOKENIZER_SHA256 = "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
 QWEN_TEMPLATE_SHA256 = "49d20d090bd09c0030f3f12d5e05c5e2c57c6864825ef2f640ca73e7578dfe24"
 QWEN_ASSET_SHA256 = "9dd98d59cd4c0817e12eba3827913f7ffd1cf874b5a7b2f908a79f052a02303e"
@@ -378,13 +380,14 @@ def _qwen_render_count(body: dict[str, Any], *, allow_incomplete_tool: bool = Fa
     def fail(reason: str) -> None:
         raise ValueError(reason)
 
-    # The pinned public template injects one extra directive for low. Medium
-    # retains the historical no-extra-line high render exactly. Neither is a
-    # claim about Groq's private serialization.
-    template_effort = "low" if body.get("reasoning_effort") == "low" else "high"
+    # None closes the thinking prefix in the pinned public template. Low adds
+    # its directive; medium retains its historical render exactly. These are
+    # local estimates, not Groq's private serialized count.
+    effort = body.get("reasoning_effort")
+    template_effort = None if effort == "none" else "low" if effort == "low" else "high"
     rendered = template.render(
         messages=messages, tools=tools,
-        add_generation_prompt=True, enable_thinking=True,
+        add_generation_prompt=True, enable_thinking=effort != "none",
         reasoning_effort=template_effort, raise_exception=fail, add_vision_id=False,
         preserve_thinking=False,
     )
@@ -407,7 +410,7 @@ def estimate_qwen_context_tokens(value: str, *, reasoning_effort: str = "medium"
         )
         if type(messages) is not list or encoded != value:
             raise ValueError("noncanonical_context_messages")
-        if reasoning_effort not in {"medium", "low"}:
+        if reasoning_effort not in {"medium", "low", "none"}:
             raise ValueError("unsupported_qwen_fragment_effort")
         base = [{"role": "system", "content": ""}, {"role": "user", "content": ""}]
         return _qwen_render_count({
@@ -519,11 +522,37 @@ def estimate_request_tokens(raw: bytes, *, basis: str = "auto") -> TokenEstimate
     if type(basis) is not str or basis not in {
         "auto", LEGACY_BASIS, TOKENIZER_BASIS_V1, TOKENIZER_BASIS_V2,
         TOKENIZER_BASIS_V3, TOKENIZER_BASIS, QWEN_SURROGATE_BASIS,
-        QWEN_TEMPLATE_BASIS, QWEN_TEMPLATE_LOW_BASIS,
+        OPENROUTER_BASIS,
+        QWEN_TEMPLATE_BASIS, QWEN_TEMPLATE_LOW_BASIS, QWEN_TEMPLATE_NONE_BASIS,
     }:
         raise ValueError("Unknown token estimate basis")
     if basis == LEGACY_BASIS:
         return _legacy(raw, None)
+    if basis == OPENROUTER_BASIS or basis == "auto" and b'"provider":"openrouter"' in raw:
+        try:
+            body = json.loads(raw)
+            if (type(body) is not dict or body.get("provider") != "openrouter"
+                    or json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=False, allow_nan=False).encode() != raw):
+                raise ValueError("noncanonical_openrouter_request")
+            native = body["native_request"]
+            if (type(native) is not dict or native.get("model") != "openai/gpt-oss-120b"
+                    or native.get("messages") != body.get("messages")
+                    or native.get("reasoning") != {"effort": "medium"}
+                    or native.get("provider") != {"ignore": ["groq"]}
+                    or native.get("max_tokens") != body.get("max_completion_tokens")
+                    or type(native.get("messages")) is not list):
+                raise ValueError("unsupported_openrouter_request")
+            native_text = json.dumps(native, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False, allow_nan=False)
+            tokens = estimate_context_tokens(native_text) + 256 + 16 * (
+                len(native["messages"]) + len(native.get("tools", []))
+            )
+            return TokenEstimate(tokens, OPENROUTER_BASIS, ASSET_SHA256, None)
+        except (KeyError, TypeError, ValueError, TokenEstimateUnavailable) as exc:
+            if basis == OPENROUTER_BASIS:
+                raise TokenEstimateUnavailable("openrouter_native_request_unavailable") from exc
+            return _legacy(raw, "openrouter_native_request_unavailable")
     qwen_selected = False
     if basis == "auto" and b'"qwen/qwen3.8-27b"' in raw:
         try:
@@ -533,6 +562,7 @@ def estimate_request_tokens(raw: bytes, *, basis: str = "auto") -> TokenEstimate
             pass
     if basis in {
         QWEN_SURROGATE_BASIS, QWEN_TEMPLATE_BASIS, QWEN_TEMPLATE_LOW_BASIS,
+        QWEN_TEMPLATE_NONE_BASIS,
     } or qwen_selected:
         body, reason = _qwen_request_shape(raw)
         if reason:
@@ -549,25 +579,31 @@ def estimate_request_tokens(raw: bytes, *, basis: str = "auto") -> TokenEstimate
         # earlier conservative basis for strict-final output until its provider
         # serialization is independently qualified.
         effort = body["reasoning_effort"]
-        if ("response_format" in body or effort not in {"medium", "low"}
+        native_bases = {
+            "medium": QWEN_TEMPLATE_BASIS,
+            "low": QWEN_TEMPLATE_LOW_BASIS,
+            "none": QWEN_TEMPLATE_NONE_BASIS,
+        }
+        if ("response_format" in body or effort not in native_bases
                 or basis == QWEN_TEMPLATE_BASIS and effort != "medium"
-                or basis == QWEN_TEMPLATE_LOW_BASIS and effort != "low"):
-            if basis in {QWEN_TEMPLATE_BASIS, QWEN_TEMPLATE_LOW_BASIS}:
+                or basis == QWEN_TEMPLATE_LOW_BASIS and effort != "low"
+                or basis == QWEN_TEMPLATE_NONE_BASIS and effort != "none"):
+            if basis in native_bases.values():
                 raise TokenEstimateUnavailable("qwen_template_unsupported_settings")
             return TokenEstimate(surrogate.tokens, surrogate.basis, None,
                                  "qwen_template_unsupported_settings")
         try:
             tokens = _qwen_render_count(body)
         except TokenEstimateUnavailable as exc:
-            if basis in {QWEN_TEMPLATE_BASIS, QWEN_TEMPLATE_LOW_BASIS}:
+            if basis in native_bases.values():
                 raise
             return TokenEstimate(surrogate.tokens, surrogate.basis, None, exc.reason)
         except (TypeError, KeyError, ValueError, RuntimeError) as exc:
-            if basis in {QWEN_TEMPLATE_BASIS, QWEN_TEMPLATE_LOW_BASIS}:
+            if basis in native_bases.values():
                 raise TokenEstimateUnavailable("qwen_template_unsupported_shape") from exc
             return TokenEstimate(surrogate.tokens, surrogate.basis, None,
                                  "qwen_template_unsupported_shape")
-        native_basis = QWEN_TEMPLATE_LOW_BASIS if effort == "low" else QWEN_TEMPLATE_BASIS
+        native_basis = native_bases[effort]
         return TokenEstimate(tokens, native_basis, QWEN_ASSET_SHA256, None)
     strict = basis != "auto"
     reason = _ordinary_request_shape(

@@ -2,7 +2,7 @@
 name: os-qualify-run
 description: Evaluate research runs across project stages using saved execution, context, API usage, evidence, collaboration, recovery, storage and presentation records. Use for run diagnostics, an explicit parallel test batch or deciding the next development test; distinguish live work from replay or fixtures. Do not use for the offline foundation alone.
 metadata:
-  version: 0.3.3
+  version: 0.3.5
 ---
 
 # Qualify a saved research run
@@ -27,6 +27,16 @@ Start the user-facing review by explaining what the selected run was intended to
 test, the task and material it received, and the behavior the evidence must show.
 State each concrete behavior and its required evidence, then label the observed
 result as demonstrated, failed, unexercised or inconclusive as appropriate.
+Re-read the exact current checklist wording before assigning a verdict. Test
+its behavior across saved input, effects and later use; do not substitute a
+preferred tool or record type, final-report shape, mission completion, or
+unrelated answer perfection as an extra acceptance gate. An imperfect answer
+can still demonstrate the target behavior; a material error in the required
+supported action cannot. For an open check, lead with the missing behavior;
+describe a tool or storage choice afterward only if it explains that gap.
+Trace why the behavior was missing from the first divergence through the model,
+host, evaluator or provider step that prevented it. Do not call an unattempted
+later step a model failure. Explain that boundary explicitly.
 Guide delivery alone does not establish productive use; one successful case
 does not establish an improvement over another approach.
 Connect the observations to that question before reporting a pass, failure or
@@ -40,6 +50,10 @@ Before choosing the next case, check whether local defaults limit the broader re
 
 1. **Reconcile execution.** Produce a private receipt using the compatible helper or saved records. Separate prepared intents, pre-dispatch markers, captured responses, usage-bearing responses, tool outcomes and accepted task outputs. A dispatch marker is not proof of provider execution or billing. Distinguish local rejection, HTTP error, failed capture, unknown outcome and provider wait. Reconcile runner manifests, observations, calls and snapshots when present. Keep absent fields and unproven lineage unknown rather than zero.
 2. **Evaluate context, calls and latency.** Compare useful evidence and accepted outputs with input/completion tokens, optional cache/reasoning subsets, corrective turns, repeated work and continued consumption. Inspect exact intent/input-inclusion records to distinguish necessary instructions, task state, tools and source passages from duplicated source text, repeated own outcomes or unrelated history. Judge them against task complexity and a declared comparable baseline, not aggregate token totals alone. Separate active work, queue/provider waits, total elapsed time and time to first useful evidence/output. Do not add cache or reasoning subsets to totals that already include them, invent reasoning usage, or claim a latency improvement without comparable observations.
+   For an OpenRouter run, distinguish its local request/RPM ceilings from a
+   provider-observed limit, and report saved cost and actual upstream endpoint
+   only when returned or independently captured by generation metadata. A
+   balanced route does not establish that a particular provider served a call.
 3. **Diagnose failures and recovery.** Find the first divergence before its downstream symptoms. Distinguish shared request/token capacity from a request too large to fit, an invalid tool selection, a tool/data failure or an uncertain external effect. Check provider headers and saved wait state when available; do not infer quota independence from different keys. Verify that repair changes the faulty request, preserves useful work and avoids duplicate accepted effects. Inspect context freshness, compaction, configuration continuity and recovery after interruption where relevant. Missing restart evidence cannot establish hours-long persistence.
 4. **Evaluate evidence and collaboration.** Check exact source copies, distinct publication/study identities, inspected passages, citations and counterevidence. A citation pointer does not establish claim support, and a source-copy count does not establish search coverage. Inspect local rejections, missing tool results and successful effects separately. For peer work, identify sender, recipient or shared audience, timestamps, requests/replies and whether the requester actually used the contribution. For experiments or analyses, inspect available input/data versions, execution artifacts, outputs and reproducibility records against that task's criteria. Tool completion, accepted output and scientific validity are different outcomes.
 5. **Evaluate persistence and human review.** When growth or persistence is in scope, compare before/after logical references, unique referenced objects and physical/database sizes separately. Account for shared objects, observation duration and concurrent work; missing metadata leaves totals incomplete. Do not delete history to improve a measurement. Review the same saved run's output, activity, communication and exact source/task/attempt links in the user-selected interface; use `$os-review-atlas` for implemented Atlas surfaces. Keep findings readable and diagnostics separate. A recorded screenshot or a passing component test is not proof of current UI behavior.

@@ -34,7 +34,7 @@ def test_first_selection_delivers_guide_once_and_replays_after_interruption(
                                  if message['role'] == 'tool'))
         if step == 2:
             assert result['optional_planning_guidance']['text'] == guide
-            assert result['optional_planning_guidance']['version'] == '2.0.0'
+            assert result['optional_planning_guidance']['version'] == '2.0.1'
             return tool('read_plan', {}, step)
         assert 'optional_planning_guidance' not in result
         if step == 3:

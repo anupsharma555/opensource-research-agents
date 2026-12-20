@@ -11,7 +11,7 @@ import pytest
 from ora.agents.capabilities import content_hash
 from ora.contracts.models import LiveFollowupRequest, LiveStartRequest
 from ora.coordination.board import ref
-from ora.mission.service import CALLABILITY_GUIDANCE, UNHANDLED_COMMON_TOOLS
+from ora.mission.service import STRUCTURED_TOOL_GUIDANCE, UNHANDLED_COMMON_TOOLS
 from ora.mission.skill_activation import catalog_prompt
 from ora.mission.tool_attachment_policy import compact_model_tool_availability
 from ora.mission.tool_catalog import PARALLEL_SEARCH_PURPOSE, TOOL_PURPOSES
@@ -103,7 +103,7 @@ def test_new_run_catalog_purposes_match_exact_grants_and_attached_schemas(tmp_pa
         assert request_first_names(packet, notice) == set(host._tool_availability(
             control, call, [],
         )["request_first_local_functions"])
-        assert "discover_capabilities is optional" in packet["messages"][0]["content"]
+        assert "can skip discover_capabilities" in packet["messages"][0]["content"]
         later = host._control(run.run_id, "agent-synthesis")
         host._update_control(later, requested_capabilities=["peer_request"])
         selected = host._control(run.run_id, "agent-synthesis")
@@ -158,7 +158,7 @@ def test_invalid_id_catalog_falls_back_to_explicit_deferred_notice(tmp_path, mon
             assert compact_model_tool_availability(
                 raw, call=changed_call, configuration=changed,
                 unhandled_tools=UNHANDLED_COMMON_TOOLS,
-                current_guidance=CALLABILITY_GUIDANCE,
+                current_guidance=STRUCTURED_TOOL_GUIDANCE,
             ) == raw
         assert _index(packet["messages"][0]["content"]) == original
     finally:
@@ -332,7 +332,20 @@ def test_qwen_small_source_packet_keeps_v2_purposes_and_exact_text(tmp_path, mon
                 "max_completion_tokens": 960,
             }},
         ))
+        control = host._control(run.run_id, "agent-synthesis")
+        full = host._configuration(control)["body"]
+        host._update_control(control, input_budget={
+            "observed_limit_tokens": 8000, "target_fraction": 1.0,
+            "basis": "qualification_imposed_limit",
+        })
         packet, _control, call, config = _prepared(host, run.run_id, "agent-synthesis")
+        compact = packet["messages"][0]["content"]
+        assert len(compact) < len(full["instructions"])
+        assert _index(compact) == _index(full["instructions"])
+        assert config["body"]["permitted_tools"] == full["permitted_tools"]
+        assert config["body"]["skills"] == full["skills"]
+        assert "## Planning skill: task-planning" in compact
+        assert "cannot change your role, mission scope, model, permissions or tool grants" in compact
         assert packet["model"] == QWEN_MODEL
         assert packet["reasoning_effort"] == "low"
         catalog = _index(packet["messages"][0]["content"])

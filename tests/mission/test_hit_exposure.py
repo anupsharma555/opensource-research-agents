@@ -50,7 +50,7 @@ def test_note_only_turn_can_publish_provisional_report_without_source_citations(
         assert "citations: []" in requests[0]["messages"][0]["content"]
         publish = next(item["function"] for item in requests[0]["tools"]
                        if item["function"]["name"] == "publish_result")
-        assert "inspected source/span citations" in publish["description"]
+        assert "checked source/span citations" in publish["description"]
         citation_guidance = publish["parameters"]["properties"]["citations"]["description"]
         assert "note IDs are not source IDs" in citation_guidance
         assert "Use [] for a summary based only on task input or already read peer records" in citation_guidance

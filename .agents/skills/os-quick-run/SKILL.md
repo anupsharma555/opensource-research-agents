@@ -2,7 +2,7 @@
 name: os-quick-run
 description: Start one immediate research run that may make multiple API calls, then explain its saved result with os-run-details. Use for a quick live behavior check, not a staged evaluation or read-only run review.
 metadata:
-  version: 0.1.2
+  version: 0.1.5
 ---
 
 # Quick live research run
@@ -54,12 +54,42 @@ available path cannot enforce the authorized attempt boundary at dispatch,
 do not launch an autonomous case under a claimed cap; identify that gap and
 offer a genuinely bounded path or obtain authorization for the actual behavior.
 
+For Neat, inspect the saved `agent-neat` OpenRouter actor route and the ignored
+local profile before choosing a launcher. `validate_search_agent.py` currently
+rejects Neat because its aggregate budget is Groq-only;
+`qualify_stage4_mission.py` does not establish a Neat-specific paid spending
+cap. Neither command is a safe Neat quick-run shortcut. Use a verified launcher
+that enforces the authorized aggregate token and dollar limits before HTTP,
+plus the OpenRouter key's spending cap, or stop before a paid dispatch. The
+profile's 50K complete-input estimate, 10K completion cap and 10 requests/minute
+are local settings, not measured upstream limits. Neat uses standard balanced
+routing among non-Groq endpoints; record the actual endpoint from saved
+generation metadata when available. Never silently substitute Sage/Groq for Neat.
+
+Before a quick live dispatch, measure the **complete serialized request** with
+the selected model's pinned tokenizer or explicitly labelled fallback estimate,
+including instructions, source text, context and tool schemas. Check the
+model/profile's verified per-request input bound with a measured counting margin;
+for a combined minute limit, also reserve a realistic next completion forecast.
+These per-request and minute checks are separate from the case's aggregate
+allowance and daily quota. If a short task is oversized, let the normal host
+defer callable tool schemas or compact recoverable context, then remeasure the
+exact packet; do not send the same oversized request after merely waiting a
+minute. Save the estimate basis, margin, source of the limit and actual provider
+count or refusal in the private receipt. A fresh quick case must not depend on
+an older run having already discovered a known provider size limit.
+
 After submission, observe the exact new run and its saved calls. Count attempted
 requests, including failed or uncertain dispatches, against the same allowance
 across retries. Stop adding cases at the first unexpected failure; inspect that
 failure before retrying. A provider minute wait can remain pending under the
 host's saved schedule. An observation deadline is not a mission cancellation or
 proof of failure. Preserve unrelated runs and holds.
+The host permits two paced retries for a captured temporary provider error per
+actor turn, using the selected model's quota scopes and saved `Retry-After` when
+present. A third consecutive server failure pauses that actor for review;
+unknown outcomes are never blindly replayed. Do not count normal scientific
+turns as retries or bypass the host by rerunning the quick case.
 
 Then apply `$os-run-details` to the exact state directory and run ID. Its report
 must show the delivered request, meaningful agent/tool actions, actual accepted
@@ -67,6 +97,9 @@ output, source support, provider-reported usage, timing, and current state. Say
 clearly when the run is still waiting or working, when usage is unknown, or when
 the behavior was not exercised. A quick result establishes only what this case
 actually demonstrated; it is not a broad evaluation or scientific validation.
+For period-wide usage after one or more quick cases, use `$os-model-usage` with
+the selected `--provider` and exact state directories; keep Groq and OpenRouter
+token and cost lanes separate.
 
 After reporting each concluded run or observation, apply
 [the Linear closeout step](../os-qualify-run/SKILL.md#close-the-loop-in-linear):

@@ -11,6 +11,7 @@ from ora.contracts.models import LiveStartRequest
 from ora.coordination.board import ref
 from ora.coordination.executor import WorkSpec
 from ora.mission.service import LocalToolRejection
+from ora.state.store import StateError
 from tests.mission.test_service import answer, drain, serialized_peer_name, service, tool
 
 
@@ -268,11 +269,11 @@ def test_absent_peer_can_be_invited_then_receive_multiline_request_under_same_mo
         host.close()
 
 
-def test_ambiguous_invited_alias_is_local_without_mail_dispatch(tmp_path, monkeypatch):
+def test_repeated_invited_alias_routes_to_stable_actor_without_guessing_task(tmp_path, monkeypatch):
     host = service(tmp_path, monkeypatch, lambda request, *, timeout: answer("Idle", 1))
     try:
         run = host.start(LiveStartRequest(
-            request_id="ambiguous-peer-alias", question="Compare synthetic views",
+            request_id="stable-invited-peer-alias", question="Compare synthetic views",
             agent_ids=["agent-synthesis"],
         ))
         control = host._control(run.run_id, "agent-synthesis")
@@ -289,6 +290,7 @@ def test_ambiguous_invited_alias_is_local_without_mail_dispatch(tmp_path, monkey
                 "target_instance_id": "agent-critique", "question": "Check the comparator",
             })
         assert absent.value.details["current_recipients"] == []
+        invitations = []
         for index in (1, 2):
             invited = host.work.invite(
                 f"invite-critic-{index}", run_ref=ref(host._run(run.run_id)),
@@ -299,22 +301,38 @@ def test_ambiguous_invited_alias_is_local_without_mail_dispatch(tmp_path, monkey
                 invitation_id=f"critic-invitation-{index}",
             )
             assert invited["status"] == "accepted"
-        with pytest.raises(LocalToolRejection) as ambiguous:
-            host._peer_request(spec, {
-                "target_instance_id": "agent-critique", "question": "Check the comparator",
-            })
-        assert "ambiguous" in ambiguous.value.condition
-        assert len(ambiguous.value.details["current_recipients"]) == 2
+            invitations.append(invited)
+        assert invitations[0]["recipient_ref"] == invitations[1]["recipient_ref"]
+        assert invitations[0]["review_control_ref"] != invitations[1]["review_control_ref"]
         assert not host.store.records("mail_request")
         assert not host.store.records("mail_message")
         assert not host.store.records("mail_outbox")
-        recipient = ambiguous.value.details["current_recipients"][0]
         saved, _refs = host._peer_request(spec, {
-            "target_instance_id": recipient["display_name"],
+            "target_instance_id": "agent-critique",
             "question": "Check the comparator\nand state the limit",
         })
         assert saved["status"] == "request_saved"
-        assert saved["recipient_id"] == recipient["target_instance_id"]
+        assert saved["recipient_id"] == invitations[0]["recipient_ref"]["id"]
+        assert len(saved["recipient_control_candidates"]) == 2
+        request = host.store.get("mail_request", saved["request_id"])
+        assert request["body"]["cause_ref"] == ref(proposal)
+        assert request["body"]["requester_id"] == spec.actor_id
+        assert request["body"]["recipient_id"] == saved["recipient_id"]
+        replay, _refs = host._peer_request(spec, {
+            "target_instance_id": "agent-critique",
+            "question": "Check the comparator\nand state the limit",
+        })
+        assert replay["request_ref"] == saved["request_ref"]
+        with pytest.raises(StateError, match="different inputs"):
+            host._peer_request(spec, {
+                "target_instance_id": "agent-critique",
+                "question": "A replay cannot replace the saved question",
+            })
+        assert host.store.get("mail_request", saved["request_id"])["body"]["question"] == (
+            "Check the comparator\nand state the limit"
+        )
         assert len(host.store.records("mail_request")) == 1
+        assert len(host.store.records("mail_message")) == 1
+        assert len(host.store.records("mail_outbox")) == 1
     finally:
         host.close()

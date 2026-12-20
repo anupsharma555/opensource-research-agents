@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -276,6 +277,195 @@ def test_invited_unrequested_peer_gets_review_turn_before_explicit_acceptance(tm
         decision="accepted",
     )
     assert replay["work_control_ref"] == accepted["work_control_ref"]
+
+
+def test_repeated_optional_invitations_reuse_one_run_actor_across_restart(tmp_path):
+    store, board, registry, work, run_ref, sender, control_ref, root_ref = setup(tmp_path)
+
+    def invite(work, number):
+        return work.invite(
+            f"offer-{number}", run_ref=run_ref, actor_id=sender["id"],
+            source_control_ref=control_ref, proposal_ref=root_ref,
+            recipient_alias="agent-critique", objective=f"Check claim {number}",
+            expected_artifact=f"Appraisal {number}", invitation_id=f"invite-{number}",
+        )
+
+    first = invite(work, 1)
+    second = invite(work, 2)
+    assert first["status"] == second["status"] == "accepted"
+    assert first["recipient_ref"] == second["recipient_ref"]
+    assert first["invitation_ref"] != second["invitation_ref"]
+    assert first["review_control_ref"] != second["review_control_ref"]
+    assert store.get(**first["review_control_ref"])["body"]["task_id"] != (
+        store.get(**second["review_control_ref"])["body"]["task_id"]
+    )
+    assert store.get("mission_run", run_ref["id"])["body"]["agent_ids"] == [
+        "agent-synthesis"
+    ]
+    assert len({item["id"] for item in store.records("agent_instance")
+                if item["body"].get("role_id") == ROLES["agent-critique"][1]}) == 1
+
+    reopened_store = StateStore(tmp_path)
+    renamed_roles = {**ROLES, "agent-critique": ("Renamed Mira", ROLES["agent-critique"][1])}
+    reopened = MissionWork(
+        reopened_store, ProposalBoard(reopened_store),
+        AgentRegistry(reopened_store, ROOT), renamed_roles,
+    )
+    assert invite(reopened, 1)["recipient_ref"] == first["recipient_ref"]
+    third = invite(reopened, 3)
+    assert third["recipient_ref"] == first["recipient_ref"]
+    assert reopened_store.get(**second["invitation_ref"])["body"]["recipient_ref"] == (
+        first["recipient_ref"]
+    )
+    assert reopened_store.get(**third["recipient_ref"])["body"]["display_name"] == (
+        store.get(**first["recipient_ref"])["body"]["display_name"]
+    )
+
+
+def test_legacy_optional_invitations_keep_own_recipients_and_new_work_reuses_first(
+    tmp_path,
+):
+    store, board, registry, work, run_ref, sender, control_ref, root_ref = setup(tmp_path)
+    legacy = []
+    for number in (1, 2):
+        invitation_id = f"legacy-invite-{number}"
+        recipient = registry.register(
+            f"mission-invited-actor:{invitation_id}",
+            mission_id="synthetic-mission", run_id=run_ref["id"],
+            role_id=ROLES["agent-critique"][1],
+            display_name=f"Mira (invited {number})",
+        )
+        offer = board.invite(
+            f"legacy-offer-{number}", mission_id="synthetic-mission",
+            invitation_id=invitation_id, proposal_id=root_ref["id"],
+            sender_id=sender["id"], recipient_id=recipient["id"],
+            objective=f"Check legacy claim {number}",
+            expected_artifact=f"Legacy appraisal {number}",
+        )
+        control_body = {
+            "run_id": run_ref["id"], "mission_id": "synthetic-mission",
+            "alias": "agent-critique", "actor_id": recipient["id"],
+            "task_id": root_ref["id"], "control_type": "invitation_review",
+            "requested_participant": False,
+            "invitation_ref": offer["invitation_ref"],
+        }
+        store.transact(
+            f"legacy-control-{number}", control_body,
+            lambda tx, number=number, body=control_body: ref(tx.put(
+                "mission_task_control", f"legacy-control-{number}", body,
+            )), mission_id="synthetic-mission",
+        )
+        legacy.append((recipient, offer))
+
+    current = store.get(**run_ref)
+    for number, (recipient, offer) in enumerate(legacy, 1):
+        replayed, requested = work._recipient(
+            current, "agent-critique", f"legacy-invite-{number}",
+        )
+        assert not requested and replayed["id"] == recipient["id"]
+        assert store.get(**offer["invitation_ref"])["body"]["recipient_ref"] == ref(
+            recipient
+        )
+    future, requested = work._recipient(current, "agent-critique", "future-invite")
+    assert not requested and future["id"] == legacy[0][0]["id"]
+    assert future["id"] != legacy[1][0]["id"]
+
+
+def test_legacy_registration_without_offer_replays_same_actor(tmp_path):
+    _store, _board, registry, work, run_ref, _sender, _control_ref, _root_ref = setup(tmp_path)
+    invitation_id = "crashed-old-offer"
+    suffix = hashlib.sha256(invitation_id.encode()).hexdigest()[:8]
+    actor = registry.register(
+        f"mission-invited-actor:{invitation_id}",
+        mission_id="synthetic-mission", run_id=run_ref["id"],
+        role_id=ROLES["agent-critique"][1],
+        display_name=f"Mira (invited {suffix})",
+    )
+    work.role_choices["agent-critique"] = (
+        "Renamed Mira", ROLES["agent-critique"][1],
+    )
+    selected, requested = work._recipient(
+        work.store.get(**run_ref), "agent-critique", invitation_id,
+    )
+    assert not requested and selected["id"] == actor["id"]
+    later, requested = work._recipient(
+        work.store.get(**run_ref), "agent-critique", "different-new-invite",
+    )
+    assert not requested and later["id"] == actor["id"]
+
+
+def test_optional_actor_replacement_changes_future_offers_only(tmp_path):
+    store, _board, registry, work, run_ref, sender, control_ref, root_ref = setup(tmp_path)
+
+    def invite(number):
+        return work.invite(
+            f"replacement-offer-{number}", run_ref=run_ref,
+            actor_id=sender["id"], source_control_ref=control_ref,
+            proposal_ref=root_ref, recipient_alias="agent-critique",
+            objective=f"Check replacement claim {number}",
+            expected_artifact=f"Replacement appraisal {number}",
+            invitation_id=f"replacement-invite-{number}",
+        )
+
+    first = invite(1)
+    successor = registry.register(
+        "replace-optional-reviewer", mission_id="synthetic-mission",
+        run_id=run_ref["id"], role_id=ROLES["agent-critique"][1],
+        display_name="Mira successor", predecessor_id=first["recipient_ref"]["id"],
+    )
+    second = invite(2)
+    assert second["recipient_ref"] == ref(successor)
+    assert invite(1)["recipient_ref"] == first["recipient_ref"]
+    assert store.get(**first["invitation_ref"])["body"]["recipient_ref"] == (
+        first["recipient_ref"]
+    )
+
+
+def test_unrelated_same_role_actor_is_not_reused_as_optional_invitee(tmp_path):
+    _store, _board, registry, work, run_ref, _sender, _control_ref, _root_ref = setup(tmp_path)
+    unrelated = registry.register(
+        "unrelated-reviewer", mission_id="synthetic-mission", run_id=run_ref["id"],
+        role_id=ROLES["agent-critique"][1], display_name="Other reviewer",
+    )
+    invited, requested = work._recipient(
+        work.store.get(**run_ref), "agent-critique", "new-optional-invite",
+    )
+    assert not requested and invited["id"] != unrelated["id"]
+
+
+def test_participating_optional_actor_wins_over_older_orphan_registration(tmp_path):
+    store, _board, registry, work, run_ref, _sender, _control_ref, root_ref = setup(tmp_path)
+    orphan_id = "old-unoffered-invite"
+    orphan_suffix = hashlib.sha256(orphan_id.encode()).hexdigest()[:8]
+    orphan = registry.register(
+        f"mission-invited-actor:{orphan_id}",
+        mission_id="synthetic-mission", run_id=run_ref["id"],
+        role_id=ROLES["agent-critique"][1],
+        display_name=f"Mira (invited {orphan_suffix})",
+    )
+    participant = registry.register(
+        "mission-invited-actor:later-participant",
+        mission_id="synthetic-mission", run_id=run_ref["id"],
+        role_id=ROLES["agent-critique"][1],
+        display_name="Mira (invited later)",
+    )
+    control_body = {
+        "run_id": run_ref["id"], "mission_id": "synthetic-mission",
+        "alias": "agent-critique", "actor_id": participant["id"],
+        "task_id": root_ref["id"], "control_type": "research_work",
+        "requested_participant": False,
+    }
+    store.transact(
+        "participating-optional-control", control_body,
+        lambda tx: ref(tx.put("mission_task_control", "participating-optional-control",
+                              control_body)),
+        mission_id="synthetic-mission",
+    )
+    run = store.get(**run_ref)
+    future, requested = work._recipient(run, "agent-critique", "future-after-participant")
+    assert not requested and future["id"] == participant["id"]
+    replay, requested = work._recipient(run, "agent-critique", orphan_id)
+    assert not requested and replay["id"] == orphan["id"]
 
 
 def test_declined_invitation_completes_review_without_opening_research_work(tmp_path):

@@ -1,21 +1,17 @@
 # General web discovery
 
-Honor no-external-search limits. Prefer permitted saved sources, known URLs and exact
-DOI/PMID routes before broad search. `search_saved_passages` and
-`search_evidence_library` make no web request. Library search returns metadata: select
-one `entry_id`, then inspect its exact permitted copy with `read_source_window`.
-Peer relevance notes are interpretations, not inspected evidence.
+## Choose a search route
 
-Request `search_web` with an information need. Choose the lane by information need:
-**Quick web lookup** (`mode="quick"`) for one gap; **Research web search**
-(`mode="research"`) for complementary questions or counterevidence (up to ten
-queries per call, no lifetime cap). Consider `read_research_activity` before substantial rounds to see peer searches
-and gaps; it is optional. Identical selected requests may share physical work while
-peers keep separate views and interpretations. Distinct questions need distinct
-queries; `refresh=true` requests new provider work. Read `read_search_results`;
-`wait=true` avoids model polling. Cancel unneeded pending work.
+- Honor no-external-search limits. Prefer permitted saved sources, known URLs and exact DOI/PMID routes.
+- `search_saved_passages` and `search_evidence_library` stay local. Library results are metadata and peer notes, not inspected evidence. Select an `entry_id`, then inspect its permitted copy with `read_source_window`.
+- Request `search_web` with the information need. Use `mode="quick"` for one gap or `mode="research"` for complementary questions or counterevidence. Research allows ten queries per call, with no fixed lifetime cap.
 
-Snippets and empty/404 results are diagnostics, not proof. Use `fetch_source`, then
-`read_source_window` before citing. Repeat rounds from remaining gaps; preserve
-versions, uncertainty and counterevidence. Explicitly request `browser_search` for
-Groq browsing; `render_source` follows ordinary extraction.
+## Coordinate and read results
+
+- Consider `read_research_activity` before substantial rounds. Identical requests can share provider work while peers keep independent views and interpretations. Use distinct queries for distinct questions and `refresh=true` for fresh provider work.
+- Read `read_search_results` with `wait=true` to avoid polling. Cancel unneeded pending work.
+
+## Verify candidates
+
+- Snippets and empty/404 results are diagnostics. Use `fetch_source`, then `read_source_window` before citing. Preserve versions, uncertainty and counterevidence.
+- Explicitly request `browser_search` for Groq browsing. Use `render_source` after ordinary extraction.

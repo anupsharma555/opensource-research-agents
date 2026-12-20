@@ -11,6 +11,7 @@ import pytest
 from ora.contracts.models import LiveStartRequest
 from ora.coordination.board import ref
 from ora.mission.context import ContextError
+from ora.mission.context_selection import GROQ_CONTEXT_SELECTION
 from ora.mission.report_lineage import report_text_access
 from ora.models.session import SessionError
 from ora.retrieval.providers import HTTPResult
@@ -62,7 +63,10 @@ def test_saved_shared_catalog_without_read_request_remains_dispatchable(tmp_path
 @pytest.mark.parametrize("compact", [False, True])
 def test_peer_accepted_report_is_indexed_then_read_from_exact_inclusion(tmp_path, monkeypatch, compact):
     if compact:
-        monkeypatch.setattr("ora.mission.context.MAX_SHARED_MATERIAL_PREVIEWS", 0)
+        monkeypatch.setattr(
+            "ora.mission.context_selection.GROQ_CONTEXT_SELECTION",
+            replace(GROQ_CONTEXT_SELECTION, shared_material_previews=0),
+        )
     host = service(tmp_path, monkeypatch, lambda _request, **_kw: answer(
         "Synthetic peer finding; methods remain uncertain.", 1,
     ))

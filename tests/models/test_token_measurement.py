@@ -3,6 +3,7 @@
 import pytest
 
 from ora.models.token_measurement import (
+    combined_limit_observation,
     input_limit_observation,
     measure_tokens,
     read_token_measurement,
@@ -66,6 +67,29 @@ def test_itpm_parser_accepts_explicit_used_count_without_counting_it_as_usage():
                               provider_error=error, model=MODEL)
     assert measured["reported_input_tokens"] is None
     assert measured["provider_admission_tokens"] == 7030
+
+
+def test_combined_tpm_413_preserves_only_model_matched_numeric_admission():
+    error = {"code": "rate_limit_exceeded", "type": "tokens", "message": (
+        f"Request too large for model `{MODEL}` in organization `synthetic-private` "
+        "on tokens per minute (TPM): Limit 8,000, Requested 8,149, try later."
+    )}
+    assert combined_limit_observation(413, error, MODEL) == {
+        "scope": "combined_tokens_per_minute", "limit_tokens": 8000,
+        "used_tokens": None, "requested_tokens": 8149,
+    }
+    assert combined_limit_observation(413, error, "other/model") is None
+    assert "synthetic-private" not in str(combined_limit_observation(413, error, MODEL))
+
+
+@pytest.mark.parametrize("message", [
+    "Request too large for model `synthetic/model` on input tokens per minute (ITPM): Limit 8000, Requested 8149.",
+    "Request too large for model `synthetic/model` on tokens per minute (TPM): Limit 8000, Requested 7999.",
+    "Request too large for model `synthetic/model` on tokens per minute (TPM): Limit 8000, Requested 8149; on tokens per minute (TPM): Limit 8000, Requested 8149.",
+])
+def test_combined_tpm_413_denies_other_dimension_or_ambiguous_text(message):
+    error = {"code": "rate_limit_exceeded", "type": "tokens", "message": message}
+    assert combined_limit_observation(413, error, MODEL) is None
 
 
 @pytest.mark.parametrize("change", [

@@ -297,6 +297,58 @@ def test_source_rich_persists_paged_discovery_and_selected_capability(
         host.close()
 
 
+@pytest.mark.parametrize("alteration", [None, "false_attachment", "changed_guidance", "extra_data"])
+def test_repeated_attached_peer_selection_preserves_checked_sources(
+    tmp_path, monkeypatch, alteration,
+):
+    host, run, sources, texts = _three_source_host(tmp_path, monkeypatch, limit=8000)
+    try:
+        control = host._control(run.run_id, "agent-synthesis")
+        host._update_control(control, requested_capabilities=["peer_request"])
+        control, call, _intent, _packet, _budget = _prepared(
+            host, run.run_id, "agent-synthesis",
+        )
+        assert "peer_request" in call["body"]["exposed_tools"]
+        selection = {
+                "status": "selected_for_next_turn", "tool_id": "peer_request",
+                "already_attached": True,
+                "next_action": (
+                    "This local function was already attached to the request that "
+                    "chose this action. Call it directly on the next turn; no further "
+                    "request_capability call is needed."
+                ),
+            }
+        if alteration == "false_attachment":
+            selection["already_attached"] = False
+        elif alteration == "changed_guidance":
+            selection["next_action"] = "Unverified scientific claim."
+        elif alteration == "extra_data":
+            selection["extra"] = "Unverified scientific claim."
+        response, _ = _saved_tool_request(
+            host, control, response_id="repeated-attached-peer-selection",
+            tool_id="repeated-peer-tool", name="request_capability",
+            arguments={"tool_id": "peer_request"}, result=selection,
+        )
+        host._update_control(control, phase="ready_model", response_ref=response,
+                             tool_turn_refs=[response])
+        if alteration:
+            assert host._source_rich_capability_results(
+                host._control(run.run_id, "agent-synthesis"),
+            ) is None
+            return
+        _control, _call, _intent, packet, _budget = _prepared(
+            host, run.run_id, "agent-synthesis",
+        )
+        supplied = [source for message in packet["messages"]
+                    if message["role"] == "user" and message["content"].startswith("{")
+                    for source in json.loads(message["content"]).get("source_packets", [])]
+        assert [item["id"] for item in supplied] == [item["id"] for item in sources]
+        assert all(text in item["text"] for text, item in zip(texts, supplied, strict=True))
+        assert not host.store.records("model_dispatch_attempt")
+    finally:
+        host.close()
+
+
 def test_source_rich_rejects_result_attributed_to_another_response(
     tmp_path, monkeypatch,
 ):

@@ -55,7 +55,7 @@ def test_provider_refusal_keeps_longer_wait_and_unknown_charge(tmp_path):
     admitted = scheduler.admit("one", "model")
     scheduler.dispatched("large", "one", admitted["generation"])
     scheduler.rate_limited("large", "one", admitted["generation"], scope=SCOPE, retry_after=120)
-    observe(scheduler, clock, remaining=8000, reset=1)
+    observe(scheduler, clock, remaining=16000, reset=1, limit=16000)
     clock.advance(60)
     restarted = make(tmp_path, clock)
     assert restarted.admit("two", "model") is None

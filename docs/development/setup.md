@@ -28,6 +28,13 @@ or call a research provider. Child processes inherit the caller's environment an
 package-manager configuration; this is not a secret-isolation sandbox. Do not put
 research-provider credentials into CI or the offline cloud environment.
 
+The offline CI matrix installs both optional groups with
+`scripts/dev setup --observability --mcp`. Each job runs `scripts/dev check`
+with one share of the Python tests. To reproduce the first share locally,
+run `PYTHONHASHSEED=0 PYTEST_ADDOPTS="-p scripts.pytest_shard --ci-shard 0 10" scripts/dev check`.
+The default local command runs the entire suite. Only the first CI job needs
+the additional browser, skill smoke and publication steps.
+
 The shared wrapper also keeps uv-managed Python installations and pip caches under
 `.local/`. This was added after an actual Codex Cloud setup found that its default
 home-directory Python installation path was read-only. Local and cloud setup now
@@ -68,6 +75,7 @@ their browser/native/synthetic proof boundaries.
 | `scripts/dev mission status --state-dir .local/research` | Read that host's saved research state without starting work. |
 | `scripts/dev setup --offline` | Install from populated caches; report an unavailable package precisely. |
 | `scripts/dev setup --observability` | Install the pinned, optional OpenTelemetry SDK and OTLP HTTP exporter for explicit trace export. |
+| `scripts/dev setup --mcp` | Install the pinned, optional Python MCP client SDK for an explicitly approved future server binding. It does not connect to a server or expose a tool to a research peer. |
 | `scripts/dev setup --audit` | Install the pinned Python advisory scanner; it does not run a scan. Combine with `--observability` if needed. |
 | `scripts/dev audit-install` | Install pinned cargo-audit into `.local/tools/cargo-audit` with a separate local Cargo cache. |
 | `scripts/dev audit` | Explicitly query public Python, JavaScript and Rust advisories; save reports under `.local/audits` without modifying lockfiles or upgrading dependencies. |
@@ -87,6 +95,13 @@ committed `uv.lock` and ordinary frontend setup; it does not enable trace export
 read `.env`, or contact LangSmith. Export requires separate explicit runtime
 configuration. A later default `setup` returns the Python environment to its
 default dependency set.
+
+The MCP client is likewise opt-in. `setup --mcp` installs the locked official
+Python SDK for local adapter development; the default mission host still has no
+MCP server binding. Its tools require separate operator configuration, permission
+and saved invocation handling before they can enter a research run.
+Read [the MCP client boundary](mcp-client.md) before integrating a server or
+interpreting an adapter result as a mission effect.
 
 Advisory checks are separate from the offline gate because they need current
 network data. `audit --ecosystem python` (or `javascript` / `rust`) narrows a scan.

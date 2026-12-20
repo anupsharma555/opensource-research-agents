@@ -34,7 +34,7 @@ def _copy_package(tmp_path: Path) -> Path:
 def test_every_role_can_use_instruction_only_planning_without_extra_capabilities():
     registry = load_registry(ROOT, set())
     skill = registry.skills[SKILL]
-    assert skill.version == "2.0.0"
+    assert skill.version == "2.0.1"
     assert skill.helper is None
     assert skill.manifest["instruction_only"] is True
     assert "helper" not in skill.manifest
@@ -74,7 +74,7 @@ def test_planning_resources_require_activation(resource):
         read_skill_resource(ROOT, active_skill_ids=[], **arguments)
     page = read_skill_resource(ROOT, active_skill_ids=[SKILL], **arguments)
     assert page["text"]
-    assert page["skill_version"] == "2.0.0"
+    assert page["skill_version"] == "2.0.1"
     with pytest.raises(StateError, match="no helper source"):
         read_skill_resource(
             ROOT, role_id="analysis", pins=pins, active_skill_ids=[SKILL],
@@ -179,3 +179,27 @@ def test_archived_planning_pin_reads_original_resources_and_rejects_drift(tmp_pa
     old.instruction_paths['rich'].write_text('Unpinned changed guidance')
     with pytest.raises(RegistryError, match='content hash differs'):
         checked_registry(root, 'analysis', pins, [SKILL])
+
+
+def test_saved_v2_planning_pin_uses_exact_dated_snapshot(tmp_path):
+    from ora.mission.skill_activation import _pin, legacy_planning_skill
+
+    root = _copy_package(tmp_path)
+    old = legacy_planning_skill(root, "2.0.0")
+    pins = {SKILL: _pin(old, True)}
+    assert pins[SKILL]["tool_ids"] == ["save_plan", "modify_plan", "read_plan"]
+    assert old.instruction_paths["concise"].read_text() != (
+        root / "runtime_skills/task_planning/CONCISE.md"
+    ).read_text()
+    checked = checked_registry(root, "analysis", pins, [SKILL])
+    assert checked.render_instructions(SKILL) == old.instruction_paths["concise"].read_text()
+    page = read_skill_resource(
+        root, role_id="analysis", pins=pins, active_skill_ids=[SKILL],
+        skill_id=SKILL, resource="rich_instructions",
+    )
+    assert page["skill_version"] == "2.0.0"
+    assert page["text"] == old.instruction_paths["rich"].read_text()[:1800]
+
+    old.instruction_paths["rich"].write_text("changed historical guidance")
+    with pytest.raises(RegistryError, match="content hash differs"):
+        checked_registry(root, "analysis", pins, [SKILL])

@@ -67,7 +67,7 @@ def test_pressure_keeps_one_complete_current_question_and_exact_identity(tmp_pat
     assert compact.estimated_tokens <= 2500
     assert incoming == {
         "owner": "peer", "ref": ref(store.get("mail_request", "delivery-request")),
-        "requester_id": "sender",
+        "requester_id": "sender", "direction": "incoming", "recipient_id": "peer",
         "question_delivery": "full_in_current_tool_result",
         "response_needed": True,
     }

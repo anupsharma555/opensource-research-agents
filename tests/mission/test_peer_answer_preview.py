@@ -24,11 +24,13 @@ from tests.mission.test_service import _search_spec, answer, service
 
 
 def _fixture(store: StateStore, *, body: str = "A bounded synthetic peer assessment.",
-             partial: bool = False, citations: list[dict] | None = None) -> dict:
+             partial: bool = False, citations: list[dict] | None = None,
+             requester_role: str | None = None) -> dict:
     def save(tx):
         tx.put("mission_run", "run", {"mission_id": "m", "question": "Synthetic question"})
         tx.put("agent_instance", "requester", {
             "mission_id": "m", "run_id": "run", "display_name": "Requester",
+            **({"role_id": requester_role} if requester_role else {}),
         })
         tx.put("agent_instance", "responder", {
             "mission_id": "m", "run_id": "run", "display_name": "Responder",
@@ -188,6 +190,104 @@ def test_long_answer_keeps_exact_refs_without_prefix_preview(tmp_path):
             break
         offset = page["next_offset"]
     assert json.loads("".join(parts))["body"] == "x" * 2100
+
+
+@pytest.mark.parametrize(("role", "focus"), [
+    ("evidence_preparation_synthesis", "finish the requested deliverable"),
+    ("independent_methods_reviewer_critic", "changes that could affect the conclusion"),
+])
+def test_revised_answer_checkpoint_keeps_run_goal_and_draft_in_view(tmp_path, role, focus):
+    store = StateStore(tmp_path)
+    saved = _fixture(store, requester_role=role)
+    mailbox = PeerMailbox(store)
+    old_review = mailbox.review_answer(
+        "review-original", mission_id="m", request_id="peer-preview-request",
+        reviewer_id="requester", answer_id=saved["answer_ref"]["id"],
+        disposition="partly_answered", reason="The original assessment missed a synthetic detail.",
+    )
+    assert old_review["status"] == "accepted"
+
+    def save_revision(tx):
+        control = tx.get("mission_task_control", "requester-control")
+        draft = tx.put("report", "draft", {
+            "mission_id": "m", "run_id": "run", "title": "Synthetic provisional draft",
+            "body": "Provisional interpretation.", "citations": [], "limitations": [],
+        })
+        tx.put("mission_task_control", control["id"], {
+            **control["body"], "provisional_direct_report_ref": ref(draft),
+        }, expected_version=control["version"])
+        task = tx.get("board_proposal", "responder-task")
+        revision = tx.put("report", "revised-reply", {
+            "mission_id": "m", "title": "Revised synthetic peer report",
+            "body": "This revision addresses the missing detail.", "citations": [], "limitations": [],
+        })
+        outcome = tx.put("board_outcome", "revised-peer-outcome", {
+            "mission_id": "m", "proposal_ref": ref(task), "result_refs": [ref(revision)],
+        })
+        tx.put("board_proposal", task["id"], {
+            **task["body"], "outcome_ref": ref(outcome),
+        }, expected_version=task["version"])
+        peer = tx.get("mission_task_control", "responder-control")
+        tx.put("mission_task_control", peer["id"], {
+            **peer["body"], "report_ref": ref(revision),
+        }, expected_version=peer["version"])
+        return ref(revision)
+
+    revision = store.transact("revised-report", {}, save_revision, mission_id="m")
+    new_reply = mailbox.record_answer(
+        "answer-revised", mission_id="m", request_id="peer-preview-request",
+        answer_id="revised-answer", responder_id="responder", artifact_ref=revision,
+    )
+    assert new_reply["status"] == "accepted"
+
+    context, pack, index = _pack(store, saved)
+    assert index["run_scope"]["question"] == "Synthetic question"
+    assert index["task"]["objective"] == "Review the peer answer"
+    checkpoint = index["task"]["peer_review_checkpoint"]
+    assert checkpoint["status"] == "revised_reply_awaiting_review"
+    assert checkpoint["request_ref"] == new_reply["request_ref"]
+    assert checkpoint["answer_ref"] == new_reply["answer_ref"]
+    assert checkpoint["previously_reviewed_answer_ref"] == saved["answer_ref"]
+    assert checkpoint["draft_saved"] is True
+    assert "run goal" in checkpoint["next_action"]
+    assert focus in checkpoint["role_focus"]
+    assert [item["answer_ref"] for item in index["peer_answer_previews"]] == [new_reply["answer_ref"]]
+    assert context.context_source_dependency_refs(pack) == ()
+    head = store.get("mail_request", "peer-preview-request")
+    assert head["body"]["answer_refs"] == [saved["answer_ref"], new_reply["answer_ref"]]
+
+    repeated_review = mailbox.review_answer(
+        "review-original-again", mission_id="m", request_id="peer-preview-request",
+        reviewer_id="requester", answer_id=saved["answer_ref"]["id"],
+        disposition="partly_answered", reason="The older answer still has the same gap.",
+    )
+    assert repeated_review["status"] == "accepted"
+    _, _, index = _pack(store, saved)
+    assert index["task"]["peer_review_checkpoint"]["answer_ref"] == new_reply["answer_ref"]
+    assert [item["answer_ref"] for item in index["peer_answer_previews"]] == [new_reply["answer_ref"]]
+
+    partial_revision_review = mailbox.review_answer(
+        "review-revision-as-partial", mission_id="m", request_id="peer-preview-request",
+        reviewer_id="requester", answer_id=new_reply["answer_ref"]["id"],
+        disposition="partly_answered", reason="The revision adds evidence with a remaining limitation.",
+    )
+    assert partial_revision_review["status"] == "accepted"
+    _, _, index = _pack(store, saved)
+    assert "peer_review_checkpoint" not in index["task"]
+    assert "peer_answer_previews" not in index
+
+    final_review = mailbox.review_answer(
+        "review-revision", mission_id="m", request_id="peer-preview-request",
+        reviewer_id="requester", answer_id=new_reply["answer_ref"]["id"],
+        disposition="answered", reason="The revision addresses the remaining detail.",
+    )
+    assert final_review["status"] == "accepted"
+    _, _, index = _pack(store, saved)
+    checkpoint = index["task"]["peer_review_checkpoint"]
+    assert checkpoint["status"] == "peer_reviews_resolved"
+    assert "Finalize when the evidence and required work support it." in checkpoint["next_action"]
+    assert "peer_answer_previews" not in index
+    assert store.get("board_proposal", saved["task_ref"]["id"])["body"]["status"] == "open"
 
 
 def test_answer_preview_is_not_sent_to_recipient_or_unrelated_peer(tmp_path):

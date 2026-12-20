@@ -18,6 +18,7 @@ from typing import Callable, Iterable
 
 from ora.agents.capabilities import content_hash
 from ora.coordination.board import ref, require_ref
+from ora.coordination.mailbox import PeerMailbox, can_cover_peer_request
 from ora.evidence.coverage import extracted_text_coverage
 from ora.evidence.windows import reading_progress
 from ora.mission.browser_search import project_browser_search
@@ -29,6 +30,7 @@ from ora.mission.shared_materials import (
     shared_material_entry,
     shared_material_view,
 )
+from ora.mission.system_memory import SystemMemory, SystemMemoryError
 from ora.mission.tool_results import (
     ASSET_PAGEABLE_TOOLS,
     MAX_RESULT_PAGE_CHARS,
@@ -59,12 +61,22 @@ from ora.state.store import canonical, identifier
 
 from .analysis_extended import EXTENDED_ANALYSIS_TOOL_SCHEMAS
 from .analysis_tools import ANALYSIS_TOOL_SCHEMAS
+from .context_selection import context_selection_limits
 from .document_context import ocr_model_view, source_copy_url
 from .document_tools import document_tool_result, image_reader_handoff
+from .peer_guidance import STRUCTURED_TOOL_GUIDANCE
 from .user_input_context import scoped_user_input
 
-PACKER_VERSION = "ora.working_context.packer.v95"
+PACKER_VERSION = "ora.working_context.packer.v106"
 MAX_INCOMING_QUESTION_WINDOW_CHARS = 600
+MAX_PENDING_RECIPIENT_CANDIDATES = 3
+MAX_INLINE_PARENT_REPORT_CHARS = 6000
+CONTEXT_PAGE_INCLUSION_HINT = (
+    "Context inclusion unavailable or belongs to another peer or task. Copy "
+    "older_records.inclusion_id from the current context index, not a report ID. "
+    "To read report text, use read_context_record with a permitted read_request "
+    "(request_capability(tool_id=read_context_record) first if it is not attached)."
+)
 SOURCE_DEPENDENT_NUMERIC_TOOLS = frozenset({
     "calculate", *ANALYSIS_TOOL_SCHEMAS, *EXTENDED_ANALYSIS_TOOL_SCHEMAS,
 })
@@ -177,17 +189,68 @@ def _peer_report_delivery(messages: Iterable[dict], report_ref: dict) -> tuple[s
     return best
 
 
+def _essential_report_visible(messages: Iterable[dict], report_ref: dict,
+                              report: dict) -> bool:
+    """Check exact body, citations and limitations in this one model request."""
+    encoded = canonical({key: report["body"][key] for key in (
+        "title", "body", "citations", "limitations", "producer_attempt_ref"
+    ) if key in report["body"]})
+    digest = hashlib.sha256(encoded.encode()).hexdigest()
+    covered = bytearray(len(encoded))
+    for message in messages:
+        if message.get("role") != "tool" or message.get("name") != "read_context_record":
+            continue
+        try:
+            result = json.loads(message["content"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not isinstance(result, dict):
+            continue
+        for page in (result, result.get("related_report_window")):
+            if (not isinstance(page, dict)
+                    or page.get("schema") != "ora.context_record_window.v1"
+                    or page.get("ref") != report_ref
+                    or page.get("report_text_status") != "available"
+                    or page.get("projection_sha256") != digest
+                    or page.get("total_chars") != len(encoded)
+                    or type(page.get("offset")) is not int
+                    or not isinstance(page.get("text"), str)):
+                continue
+            start, fragment = page["offset"], page["text"]
+            end = start + len(fragment)
+            if (start < 0 or end > len(encoded)
+                    or page.get("returned_chars") != len(fragment)
+                    or fragment != encoded[start:end]):
+                continue
+            covered[start:end] = b"\x01" * len(fragment)
+    decoder = json.JSONDecoder()
+    cursor = 1
+    field_spans = {}
+    while cursor < len(encoded) - 1:
+        key, cursor = decoder.raw_decode(encoded, cursor)
+        cursor += 1
+        start = cursor
+        _, cursor = decoder.raw_decode(encoded, cursor)
+        field_spans[key] = (start, cursor)
+        if encoded[cursor] == ",":
+            cursor += 1
+    return all(
+        key in field_spans and all(covered[field_spans[key][0]:field_spans[key][1]])
+        for key in ("body", "citations", "limitations")
+    )
+
+
 MAX_CONTEXT_PAGE_CHARS = 1800
 MAX_CONTEXT_PAGE_ITEMS = 20
 MAX_CONTEXT_RECORD_WINDOW_CHARS = 2000
 MAX_RECENT_SEARCH_RECAP = 4
+MAX_SAVED_PASSAGE_ROUTES = 4
 MAX_SEARCH_RECAP_SCAN = 12
 MAX_RECENT_INSPECTION_RECAP = 4
 MAX_SCOPE_PREVIEW_CHARS = 1200
 MAX_QUESTION_PREVIEW_CHARS = 2048
 MAX_PARENT_PREVIEW_CHARS = 700
 MAX_PARTIAL_OUTPUT_PREVIEW_CHARS = 600
-MAX_SHARED_MATERIAL_PREVIEWS = 6
 MAX_PEER_ANSWER_REPORT_CHARS = 2000
 
 
@@ -224,6 +287,25 @@ class ContextPack:
     note_text_refs: tuple[dict, ...] = ()
     conversation_source_dependency_refs: tuple[dict, ...] = ()
     selected_source_inputs: tuple[dict, ...] | None = None
+    control_ref: dict | None = None
+
+
+def _task_first_context_json(index: dict) -> str:
+    """Put the model's active work ahead of the saved navigation records."""
+    priority = (
+        "task", "run_scope", "user_input_guidance", "incoming_request",
+        "peer_answer_review_cues", "peer_answer_previews", "peer_review_guidance",
+        "peer_work_status", "current_tool_feedback", "request_dispositions",
+    )
+    ordered = {key: index[key] for key in priority if key in index}
+    if isinstance(task := ordered.get("task"), dict):
+        task_fields = ("objective", "peer_review_checkpoint", "expected_artifact", "next_action")
+        ordered["task"] = {
+            **{key: task[key] for key in task_fields if key in task},
+            **{key: task[key] for key in sorted(task.keys() - set(task_fields))},
+        }
+    ordered.update({key: index[key] for key in sorted(index.keys() - ordered.keys())})
+    return json.dumps(ordered, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def _sha(value: object) -> str:
@@ -486,8 +568,9 @@ def _own_publication_wrapper(store: StateStore, outcome: dict, *, actor_id: str,
 class WorkingContext:
     """Prepare current peer context and prove exact inclusion in a model intent."""
 
-    def __init__(self, store: StateStore) -> None:
+    def __init__(self, store: StateStore, *, system_memory_store: StateStore | None = None) -> None:
         self.store = store
+        self.system_memory_store = system_memory_store or store
 
     def _peer_decline_reason(self, request: dict, *, mission_id: str,
                              actor_id: str) -> tuple[dict, tuple[dict, ...]]:
@@ -626,6 +709,47 @@ class WorkingContext:
                     return entry
         return None
 
+    def _linked_peer_request(self, repeat: dict, *, actor_id: str, task_id: str,
+                             mission_id: str, inclusion_id: str) -> tuple[dict, list[dict]] | None:
+        """Give the requester the current disposition and exact prior answer, if available."""
+        body = repeat["body"]
+        pointer = body.get("covered_by_request_ref")
+        if (body.get("status") != "declined" or body.get("requester_id") != actor_id
+                or (body.get("cause_ref") or {}).get("id") != task_id
+                or not isinstance(pointer, dict)):
+            return None
+        linked = self.store.get(**pointer)
+        original = self.store.get("mail_request", pointer["id"])
+        if linked is None or original is None or not can_cover_peer_request(linked, repeat):
+            return None
+        card = {"repeat_ref": ref(repeat), "covered_by_request_ref": pointer,
+                "original_request_ref": ref(original), "original_status": original["body"]["status"]}
+        included = [repeat, original]
+        if not can_cover_peer_request(original, repeat):
+            card["guidance"] = "The original request is no longer active or reusable."
+            return card, included
+        card["guidance"] = "Follow the original request for this work."
+        original_body = original["body"]
+        answers = original_body.get("answer_refs", [])
+        answer_ref = original_body.get("accepted_answer_ref")
+        if answers and original_body["status"] in {"awaiting_review", "partial_awaiting_review"}:
+            answer_ref = answers[-1]
+        if answer_ref is not None:
+            answer = self.store.get(**answer_ref)
+            entry = self._provisional_peer_answer_entry(
+                original, answer, mission_id=mission_id, actor_id=actor_id, task_id=task_id,
+                pointer=answer["body"]["artifact_ref"],
+            ) if answer else None
+            if entry is not None:
+                card["answer_ref"] = answer_ref
+                card["report_status"] = entry["status"]
+                if entry["status"] == "peer_answer_text_available":
+                    card["read_request"] = {"tool": "read_context_record",
+                                            "inclusion_id": inclusion_id, **entry["ref"],
+                                            "offset": 0, "limit": MAX_CONTEXT_RECORD_WINDOW_CHARS}
+                    included.append(answer)
+        return card, included
+
     def _peer_answer_material(self, request: dict, answer: dict, *,
                               mission_id: str, actor_id: str, task_id: str
                               ) -> tuple[str, dict, dict, dict] | None:
@@ -638,7 +762,7 @@ class WorkingContext:
                 or asked.get("mission_id") != mission_id
                 or asked.get("requester_id") != actor_id
                 or asked.get("status") not in {
-                    "awaiting_review", "partial_awaiting_review",
+                    "awaiting_review", "partial_awaiting_review", "partly_answered",
                 }
                 or answered.get("mission_id") != mission_id
                 or answered.get("request_id") != request["id"]
@@ -647,6 +771,10 @@ class WorkingContext:
                 or not isinstance(cause_ref, dict)
                 or cause_ref.get("kind") != "board_proposal"
                 or cause_ref.get("id") != task_id):
+            return None
+        if asked["status"] == "partly_answered" and (
+            ref(answer) != answer_refs[-1] or self._review_before_revision(request) is None
+        ):
             return None
         pointer = answered.get("artifact_ref")
         if (type(pointer) is not dict
@@ -716,10 +844,167 @@ class WorkingContext:
             "action": "review_peer_answer", "report_delivery": "complete_in_input",
         }
 
+    def _review_before_revision(self, request: dict) -> dict | None:
+        pointers = request["body"].get("answer_refs", [])
+        if len(pointers) < 2:
+            return None
+        db = self.store._connect()
+        try:
+            reviewed = [dict(row) for row in db.execute(
+                "SELECT target_kind AS kind,target_id AS id,target_version AS version "
+                "FROM links WHERE source_kind='mail_request' AND source_id=? AND source_version<=? "
+                "AND relation='reviewed_answer' ORDER BY source_version DESC",
+                (request["id"], request["version"]),
+            )]
+        finally:
+            db.close()
+        if reviewed and reviewed[0] in pointers[:-1] and pointers[-1] not in reviewed:
+            return reviewed[0]
+        return None
+
+    def _revised_peer_reviews(self, requests: list[dict], *, mission_id: str,
+                              actor_id: str, task_id: str) -> dict[str, dict]:
+        """Choose the current readable revision and identify the prior reviewed answer."""
+        revisions = {}
+        for request in requests:
+            body = request["body"]
+            pointers = body.get("answer_refs", [])
+            if (body.get("requester_id") != actor_id or body.get("reviewer_id") != actor_id
+                    or body.get("status") not in {"awaiting_review", "partial_awaiting_review", "partly_answered"}
+                    or len(pointers) < 2):
+                continue
+            prior = self._review_before_revision(request)
+            if prior is None:
+                continue
+            answer = self.store.get(**pointers[-1])
+            if answer is None or self._peer_answer_material(
+                request, answer, mission_id=mission_id, actor_id=actor_id, task_id=task_id,
+            ) is None:
+                continue
+            revisions[request["id"]] = {
+                "request_ref": ref(request), "answer_ref": ref(answer),
+                "previously_reviewed_answer_ref": prior,
+            }
+        return revisions
+
+    def _prior_sent_peer_report_prefix(self, control: dict | None, pointer: dict, *,
+                                       mission_id: str, actor_id: str,
+                                       task_id: str) -> tuple[int, int] | None:
+        """Find a checked report prefix that reached a captured earlier model turn.
+
+        A saved tool result alone is insufficient: the next exact request must
+        contain that result and have a captured model response. This is only
+        navigation progress, never complete-delivery or review credit.
+        """
+        if (control is None or control["body"].get("mission_id") != mission_id
+                or control["body"].get("actor_id") != actor_id
+                or control["body"].get("task_id") != task_id):
+            return None
+        report = self.store.get(**pointer)
+        if (report is None or ref(report) != pointer
+                or report_text_access(self.store, report)["status"] != "available"):
+            return None
+        projection = {key: report["body"][key] for key in (
+            "title", "body", "citations", "limitations", "producer_attempt_ref"
+        ) if key in report["body"]}
+        encoded = canonical(projection)
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
+        turns = control["body"].get("tool_turn_refs", [])
+        if not isinstance(turns, list):
+            return None
+        pages = []
+        # Search newest first and stop at the latest captured first page. An
+        # arbitrary turn horizon would reset the reader after a long wait or
+        # many unrelated tool turns.
+        for position in range(len(turns) - 2, -1, -1):
+            prior_ref, next_ref = turns[position], turns[position + 1]
+            if self.store.get("context_tool_result", f"tool-result:{prior_ref['id']}") is None:
+                continue
+            try:
+                _result, payload = self._saved_result_scope(
+                    f"tool-result:{prior_ref['id']}", mission_id=mission_id,
+                    actor_id=actor_id, task_id=task_id,
+                )
+                if payload.get("name") != "read_context_record":
+                    continue
+                result = json.loads(payload["content"])
+                next_response = self.store.get(**next_ref)
+                next_intent = (self.store.get(**next_response["body"]["intent_ref"])
+                               if next_response is not None else None)
+                next_call = (self.store.get(**next_response["body"]["call_ref"])
+                             if next_response is not None else None)
+                dispatch = (self.store.get(
+                    "model_dispatch_attempt", f"model-dispatch:{next_intent['id']}"
+                ) if next_intent is not None else None)
+                if (next_response is None
+                        or next_response["body"].get("status") not in {
+                            "tool_requested", "complete",
+                        }
+                        or next_response["body"].get("http_status") not in (None, 200)
+                        or next_intent is None or next_call is None
+                        or dispatch is None
+                        or dispatch["body"].get("status") != "captured"
+                        or dispatch["body"].get("intent_ref") != ref(next_intent)
+                        or dispatch["body"].get("receipt_ref") != next_ref
+                        or next_response["body"].get("intent_ref") != ref(next_intent)
+                        or next_response["body"].get("request_sha256")
+                        != next_intent["body"].get("request_sha256")
+                        or next_intent["body"].get("call_ref")
+                        != next_response["body"].get("call_ref")
+                        or next_intent["body"].get("mission_id") != mission_id
+                        or next_intent["body"].get("instance_id") != actor_id
+                        or next_intent["body"].get("task_id") != task_id
+                        or next_call["body"].get("instance_id") != actor_id
+                        or next_call["body"].get("task_id") != task_id
+                        or next_call["body"].get("mission_id") != mission_id):
+                    continue
+                raw = self.store.read_blob(next_intent["body"]["blob"]["sha256"])
+                raw_bytes = raw.encode() if isinstance(raw, str) else raw
+                if hashlib.sha256(raw_bytes).hexdigest() != next_intent["body"].get(
+                    "request_sha256"
+                ):
+                    continue
+                sent = json.loads(raw)
+                if not any(
+                    message.get("role") == "tool"
+                    and message.get("name") == payload["name"]
+                    and message.get("tool_call_id") == payload["tool_call_id"]
+                    and message.get("content") == payload["content"]
+                    for message in sent.get("messages", [])
+                ):
+                    continue
+                candidates = [result, result.get("related_report_window")]
+                for page in candidates:
+                    if (not isinstance(page, dict)
+                            or page.get("schema") != "ora.context_record_window.v1"
+                            or page.get("ref") != pointer
+                            or page.get("report_text_status") != "available"
+                            or page.get("projection_sha256") != digest
+                            or page.get("total_chars") != len(encoded)
+                            or type(page.get("offset")) is not int
+                            or type(page.get("returned_chars")) is not int
+                            or page["offset"] < 0 or page["returned_chars"] < 1
+                            or page["offset"] + page["returned_chars"] > len(encoded)
+                            or page.get("text") != encoded[
+                                page["offset"]:page["offset"] + page["returned_chars"]
+                            ]):
+                        continue
+                    pages.append(page)
+                if any(page["offset"] == 0 for page in pages):
+                    break
+            except (ContextError, StateError, KeyError, TypeError, ValueError):
+                continue
+        end = 0
+        for page in sorted(pages, key=lambda item: (item["offset"], -item["returned_chars"])):
+            if page["offset"] <= end < page["offset"] + page["returned_chars"]:
+                end = page["offset"] + page["returned_chars"]
+        return (end, len(encoded)) if 0 < end < len(encoded) else None
+
     def _peer_answer_review_cue(self, request: dict, answer: dict, *,
                                 mission_id: str, actor_id: str, task_id: str,
                                 inclusion_id: str,
-                                visible_messages: Iterable[dict] = ()) -> dict | None:
+                                visible_messages: Iterable[dict] = (),
+                                control: dict | None = None) -> dict | None:
         """Keep a permitted question and exact read path when its report cannot fit."""
         material = self._peer_answer_material(
             request, answer, mission_id=mission_id, actor_id=actor_id,
@@ -727,7 +1012,8 @@ class WorkingContext:
         )
         if material is None:
             return None
-        question, pointer, entry, _projection = material
+        question, pointer, entry, projection = material
+        visible_messages = tuple(visible_messages)
         cue = {
             "authority": "model_authored_peer_data_not_verified_evidence",
             "owner": "you", "by": answer["body"]["responder_id"],
@@ -736,12 +1022,98 @@ class WorkingContext:
             "partial": answer["body"].get("partial") is True,
             "read_request": _shared_material_reader_view(entry, inclusion_id)["read_request"],
         }
+        def with_saved_answer_status() -> dict:
+            if (request["body"].get("accepted_answer_ref") is None
+                    and ref(answer) in request["body"].get("answer_refs", [])):
+                partial_answer = answer["body"].get("partial") is True
+                cue["peer_answer_status"] = (
+                    "saved_partial_available" if partial_answer else "saved_available"
+                )
+                cue["review_status"] = "pending"
+                if ("read_request" in cue
+                        and cue.get("report_delivery") not in {
+                            "complete_in_input", "essential_in_current_input",
+                        }):
+                    cue["next_action"] = (
+                        "Read this saved partial report with read_request; then decide if more peer input is needed."
+                        if partial_answer else
+                        "Use read_request before review_peer_answer; do not wait for this saved answer."
+                    )
+            return cue
         delivery, next_offset = _peer_report_delivery(visible_messages, pointer)
+        essential_visible = (delivery != "complete_in_input"
+                             and _essential_report_visible(
+                                 visible_messages, pointer, self.store.get(**pointer),
+                             ))
         if delivery == "complete_in_input":
             cue.pop("read_request")
             cue["report_delivery"] = delivery
         elif delivery == "partial_in_input":
             cue["read_request"]["offset"] = next_offset
+            # The current answer-reader result can already carry the full
+            # question and an exact continuation for its partial report.
+            # Keep that old, checked inclusion coordinate instead of
+            # repeating the question or implying review is complete.
+            for message in visible_messages:
+                if message.get("role") != "tool" or message.get("name") != "read_context_record":
+                    continue
+                try:
+                    window = json.loads(message["content"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not isinstance(window, dict):
+                    continue
+                review = window.get("peer_review")
+                reader = window.get("related_report_read_request")
+                if (window.get("schema") != "ora.context_record_window.v1"
+                        or window.get("ref") != ref(answer)
+                        or not isinstance(review, dict)
+                        or review.get("request_ref") != ref(request)
+                        or review.get("answer_ref") != ref(answer)
+                        or review.get("question") != question
+                        or window.get("related_report_complete") is not False
+                        or not isinstance(reader, dict)
+                        or reader.get("tool") != "read_context_record"
+                        or {key: reader.get(key) for key in ("kind", "id", "version")}
+                        != pointer
+                        or reader.get("offset") != next_offset
+                        or type(reader.get("limit")) is not int
+                        or reader["limit"] < 1
+                        or not isinstance(reader.get("inclusion_id"), str)):
+                    continue
+                try:
+                    self.read_omitted_record(
+                        mission_id=mission_id, actor_id=actor_id, task_id=task_id,
+                        inclusion_ref={"kind": "context_inclusion",
+                                       "id": reader["inclusion_id"], "version": 1},
+                        pointer=pointer, offset=next_offset, limit=reader["limit"],
+                    )
+                except (ContextError, StateError, KeyError, TypeError, ValueError):
+                    continue
+                cue["read_request"] = reader
+                cue["report_delivery"] = "partial_in_current_tool_result"
+                cue["question_status"] = "full_in_current_tool_result"
+                cue["question_chars"] = len(question)
+                if essential_visible:
+                    cue["report_delivery"] = "essential_in_current_input"
+                return with_saved_answer_status()
+        elif (prior := self._prior_sent_peer_report_prefix(
+                control, pointer, mission_id=mission_id, actor_id=actor_id,
+                task_id=task_id)) is not None:
+            cue["read_request"]["offset"] = prior[0]
+            cue["prior_read_progress"] = {
+                "status": "prior_sent_prefix_not_current_delivery",
+                "prefix_chars": prior[0], "total_chars": prior[1],
+                "backread_request": {**cue["read_request"], "offset": 0},
+            }
+            essential = {key: projection[key] for key in (
+                "body", "citations", "limitations",
+            )}
+            if len(canonical(essential)) <= 3000:
+                # A prior page is navigation evidence only. Re-deliver the
+                # exact review substance in this stateless request when it fits.
+                cue["review_material"] = essential
+                cue["report_delivery"] = "essential_in_current_input"
         if len(question) <= MAX_INCOMING_QUESTION_WINDOW_CHARS:
             cue["question"] = question
         else:
@@ -751,7 +1123,9 @@ class WorkingContext:
                 "tool": "read_context_record", "inclusion_id": inclusion_id,
                 **ref(request), "offset": 0, "limit": MAX_CONTEXT_RECORD_WINDOW_CHARS,
             }
-        return cue
+        if essential_visible:
+            cue["report_delivery"] = "essential_in_current_input"
+        return with_saved_answer_status()
 
     @staticmethod
     def _visible_report_page_items(page: object) -> list[dict]:
@@ -1383,7 +1757,15 @@ class WorkingContext:
                     f"context:model-intent:{pack.call_ref['id']}:{pack.call_ref['version']}"
                 ),
                 visible_messages=pack.messages[:-1],
+                control=(self._current_control(
+                    pack.control_ref, config["body"]["mission_id"],
+                    config["body"]["instance_id"], pack.task_ref["id"],
+                ) if pack.control_ref is not None else None),
             )
+            if expected is not None and "review_material" not in visible:
+                expected.pop("review_material", None)
+                if expected.get("report_delivery") == "essential_in_current_input":
+                    expected.pop("report_delivery")
             if expected != visible:
                 raise ContextError("Visible peer answer review cue changed or lost access")
             read_request = visible.get("read_request")
@@ -1498,19 +1880,24 @@ class WorkingContext:
             for pointer in pointers:
                 dependencies[(pointer["kind"], pointer["id"], pointer["version"])] = pointer
         saved_passage_navigation = index.get("latest_saved_passage_navigation")
-        if saved_passage_navigation is not None:
+        prior_passage_navigation = index.get("recent_saved_passage_navigation")
+        if saved_passage_navigation is not None or prior_passage_navigation is not None:
             config = self.store.get(**pack.configuration_ref)
             controls = [item for item in _heads(self.store, "mission_task_control")
                         if item["body"].get("mission_id") == config["body"]["mission_id"]
                         and item["body"].get("actor_id") == config["body"]["instance_id"]
                         and item["body"].get("task_id") == pack.task_ref["id"]
                         and item["body"].get("run_id") == pack.run_ref["id"]]
-            current_navigation = (
-                self._saved_passage_navigation(
+            current_navigations = (
+                self._saved_passage_navigations(
                     controls[0], mission_id=config["body"]["mission_id"],
                     actor_id=config["body"]["instance_id"], task_id=pack.task_ref["id"],
-                ) if len(controls) == 1 else None
+                    max_routes=context_selection_limits(
+                        config["body"].get("provider")
+                    ).saved_passage_routes,
+                ) if len(controls) == 1 else []
             )
+            current_navigation = current_navigations[0] if current_navigations else None
             # Prepared packets from before the new explanatory label remain
             # valid. All existing references, coordinates and use checks match.
             legacy_navigation = (
@@ -1526,13 +1913,23 @@ class WorkingContext:
             if (current_navigation is None or saved_passage_navigation not in (
                     current_navigation, legacy_navigation, projected_navigation)):
                 raise ContextError("Saved-passage navigation changed before preparation")
-            result = self.store.get(**saved_passage_navigation["saved_result_ref"])
-            payload = json.loads(self.store.read_blob(result["body"]["blob"]["sha256"]))
-            producing = self.response_source_dependencies(
-                result["body"]["response_ref"], require_permitted=False,
-            )
-            for pointer in [*producing, *json.loads(payload["content"])["source_dependency_refs"]]:
-                dependencies[(pointer["kind"], pointer["id"], pointer["version"])] = pointer
+            current_prior = [
+                self._compact_saved_passage_route(self._page_covered_saved_passage_choices(
+                    controls[0], navigation, pack.selected_source_inputs))
+                for navigation in current_navigations[1:]
+            ]
+            if (prior_passage_navigation is not None
+                    and (not isinstance(prior_passage_navigation, list)
+                         or prior_passage_navigation != current_prior[:len(prior_passage_navigation)])):
+                raise ContextError("Saved-passage navigation changed before preparation")
+            for navigation in [saved_passage_navigation, *(prior_passage_navigation or [])]:
+                result = self.store.get(**navigation["saved_result_ref"])
+                payload = json.loads(self.store.read_blob(result["body"]["blob"]["sha256"]))
+                producing = self.response_source_dependencies(
+                    result["body"]["response_ref"], require_permitted=False,
+                )
+                for pointer in [*producing, *json.loads(payload["content"])["source_dependency_refs"]]:
+                    dependencies[(pointer["kind"], pointer["id"], pointer["version"])] = pointer
         wrong_reader_navigation = index.get("wrong_image_reader_navigation")
         if wrong_reader_navigation is not None:
             config = self.store.get(**pack.configuration_ref)
@@ -1977,6 +2374,58 @@ class WorkingContext:
             raise ContextError("Saved result differs from its exact tool request")
         return result, payload
 
+    def _current_optional_work(self, run_id: str) -> list[dict]:
+        """Project current optional controls without replaying a stale tool snapshot."""
+        return [
+            {
+                "control_ref": ref(record),
+                "proposal_ref": body["proposal_ref"],
+                "actor_id": body["actor_id"],
+                "control_type": body["control_type"],
+                "scope_status": body["scope_status"],
+                "phase": body["phase"],
+            }
+            for record in _heads(self.store, "mission_task_control")
+            if (body := record["body"]).get("run_id") == run_id
+            and body.get("scope_required") is False
+            and body.get("phase") not in {"done", "deferred", "cancelled"}
+        ]
+
+    def _current_system_memory_result(self, content: dict) -> dict:
+        """Recheck saved lesson reads without widening their original result."""
+        memory = SystemMemory(self.system_memory_store)
+
+        def exact_current(item: object) -> dict | None:
+            pointer = item.get("ref") if isinstance(item, dict) else None
+            if (not isinstance(pointer, dict)
+                    or set(pointer) != {"kind", "id", "version"}
+                    or pointer.get("kind") != "system_memory_lesson"):
+                return None
+            try:
+                current = memory.read(lesson_id=pointer["id"],
+                                      version=pointer["version"])
+            except (SystemMemoryError, KeyError, TypeError, ValueError):
+                return None
+            return current if current == item else None
+
+        if content.get("status") == "found":
+            current = exact_current(content.get("lesson"))
+            return ({"status": "found", "lesson": current} if current else {
+                "status": "reviewed_lesson_unavailable_current_version",
+                "lesson_ref": (content.get("lesson") or {}).get("ref"),
+            })
+        if content.get("status") == "listed" and isinstance(content.get("items"), list):
+            checked = [current for item in content["items"]
+                       if (current := exact_current(item)) is not None]
+            omitted = len(content["items"]) - len(checked)
+            return {
+                "status": ("listed" if omitted == 0 else "listed_with_stale_omissions"),
+                "items": checked,
+                "stale_omitted_count": omitted,
+                "next_after_id": content.get("next_after_id"),
+            }
+        return content
+
     def read_tool_result(self, *, mission_id: str, actor_id: str, task_id: str,
                          result_id: str, offset: int, limit: int,
                          projection_sha256: str) -> dict:
@@ -2187,6 +2636,27 @@ class WorkingContext:
                 projection["note"] = note_projection(content["note"])
                 if "text" not in projection["note"]["body"]:
                     projection["status"] = "data_unavailable_due_source_use"
+        elif name == "prepare_draft_review":
+            from .draft_review import read_draft_review
+
+            draft_ref = content.get("draft_ref")
+            if not isinstance(draft_ref, dict):
+                projection = {"status": content.get("status", "draft_not_saved")}
+            else:
+                try:
+                    projection = read_draft_review(
+                        self.store, draft_ref=draft_ref, mission_id=mission_id,
+                        actor_id=actor_id, task_id=task_id,
+                    )
+                except (StateError, KeyError, TypeError, ValueError) as exc:
+                    raise ContextError("Saved draft review needs an exact current reader") from exc
+                if projection["status"] != "draft_unavailable_due_source_use":
+                    projection["optional_work"] = self._current_optional_work(
+                        projection["scope"]["run_id"]
+                    )
+                    projection["optional_work_basis"] = "current_run_control_heads"
+        elif name == "read_system_memory":
+            projection = self._current_system_memory_result(content)
         elif name == "read_note":
             projection = {"status": "found", "note": note_projection(content.get("note"))}
         elif name == "search_notes":
@@ -2353,9 +2823,20 @@ class WorkingContext:
                 "listing_read": listed,
                 "status": "permitted_navigation_only"} if fetched or listed else None
 
-    def _saved_passage_navigation(self, control: dict, *, mission_id: str,
-                                  actor_id: str, task_id: str) -> dict | None:
-        """Retain the latest peer-selected saved-text route, not its snippets as evidence."""
+    @staticmethod
+    def _compact_saved_passage_route(navigation: dict) -> dict:
+        """Keep earlier exact reads and their saved listing, without repeated counts."""
+        return {key: navigation[key] for key in (
+            "saved_result_ref", "query", "read_choices_from_saved_result",
+            "read_full_saved_listing", "read_choices_status",
+        )}
+
+    def _saved_passage_navigations(self, control: dict, *, mission_id: str,
+                                   actor_id: str, task_id: str,
+                                   max_routes: int = MAX_SAVED_PASSAGE_ROUTES) -> list[dict]:
+        """Find a bounded set of distinct, currently permitted saved-text routes."""
+        navigations = []
+        seen_reads = set()
         for pointer in reversed(control["body"].get("tool_turn_refs", [])):
             try:
                 result, payload = self._saved_result_scope(
@@ -2370,12 +2851,12 @@ class WorkingContext:
                         or not isinstance(content.get("query"), str)
                         or not isinstance(content.get("results"), list)
                         or not isinstance(content.get("source_dependency_refs"), list)):
-                    return None
+                    continue
                 if (type(content.get("result_count")) is not int
                         or content["result_count"] < 0
                         or type(content.get("cursor")) is not int
                         or content["cursor"] < 0):
-                    return None
+                    continue
                 dependencies = [
                     *self.response_source_dependencies(
                         result["body"]["response_ref"], require_permitted=False,
@@ -2385,7 +2866,7 @@ class WorkingContext:
                        or (copy := self.store.get(**source_ref)) is None
                        or self._source_status(copy)["model_input_status"] != "permitted"
                        for source_ref in dependencies):
-                    return None
+                    continue
                 reads = []
                 for hit in content["results"][:2]:
                     action = hit.get("next_request") if isinstance(hit, dict) else None
@@ -2394,25 +2875,43 @@ class WorkingContext:
                             or action.get("tool") != "read_source_window"
                             or source_ref not in content["source_dependency_refs"]
                             or action.get("source_id") != source_ref["id"]
-                            or action.get("source_version") != source_ref["version"]):
-                        return None
+                            or action.get("source_version") != source_ref["version"]
+                            or any(type(action.get(key)) is not int or action[key] < 0
+                                   for key in ("block_offset", "char_offset", "char_limit"))):
+                        reads = []
+                        break
                     reads.append({"source_ref": source_ref,
                                   "block_locator": hit.get("block_locator"),
                                   "read": action})
-                return {
+                if content["results"] and not reads:
+                    continue
+                distinct = []
+                for choice in reads:
+                    identity = (
+                        canonical(choice["source_ref"]),
+                        tuple(choice["read"].get(key) for key in (
+                            "block_offset", "char_offset", "char_limit",
+                        )),
+                    )
+                    if not navigations or identity not in seen_reads:
+                        distinct.append(choice)
+                    seen_reads.add(identity)
+                if reads and not distinct:
+                    continue
+                navigations.append({
                     "status": "saved_lexical_navigation_not_checked_claim_evidence",
                     "saved_result_ref": ref(result),
                     "query": content["query"],
                     "total_query_matches": content["result_count"],
                     "saved_page_matches": len(content["results"]),
-                    "previewed_saved_page_matches": len(reads),
+                    "previewed_saved_page_matches": len(distinct),
                     "coverage": content.get("coverage"),
-                    "read_choices_from_saved_result": reads,
+                    "read_choices_from_saved_result": distinct,
                     "read_choices_status": (
                         "Suggested next reads, not executed-read records or evidence "
                         "of completed coverage."
                     ),
-                    "additional_saved_page_matches": len(content["results"]) - len(reads),
+                    "additional_saved_page_matches": len(content["results"]) - len(distinct),
                     "additional_query_matches_outside_saved_page": max(
                         0, content["result_count"] - content["cursor"] - len(content["results"])),
                     "next_search_page_request": content.get("next_request"),
@@ -2421,10 +2920,20 @@ class WorkingContext:
                         "offset": 0, "limit": 1800, "projection_sha256": "",
                     },
                     "read_requires_current_source_use": True,
-                }
+                })
+                if len(navigations) >= max_routes:
+                    break
             except (StateError, ValueError, KeyError, TypeError, AttributeError):
-                return None
-        return None
+                continue
+        return navigations
+
+    def _saved_passage_navigation(self, control: dict, *, mission_id: str,
+                                  actor_id: str, task_id: str) -> dict | None:
+        """Preserve the established latest-route shape for saved packets."""
+        routes = self._saved_passage_navigations(
+            control, mission_id=mission_id, actor_id=actor_id, task_id=task_id,
+        )
+        return routes[0] if routes else None
 
     def _page_covered_saved_passage_choices(
         self, control: dict, navigation: dict,
@@ -2708,6 +3217,7 @@ class WorkingContext:
                 *SOURCE_DEPENDENT_NUMERIC_TOOLS, "publish_result",
                 "search_saved_passages", "read_browser_search_result",
                 "search_scholarly", "save_plan", "modify_plan",
+                "prepare_draft_review",
                 "search_web", "read_search_results", "render_source",
                 "read_document_ocr", "inspect_figure",
                 "list_source_assets", "fetch_source_asset",
@@ -2877,6 +3387,63 @@ class WorkingContext:
                         "status": "data_unavailable_due_source_use",
                         "saved_tool_result_ref": ref(result),
                     })}
+        if payload.get("name") == "prepare_draft_review":
+            from .draft_review import read_draft_review
+
+            saved = json.loads(payload["content"])
+            draft_ref = saved.get("draft_ref") if isinstance(saved, dict) else None
+            if isinstance(draft_ref, dict):
+                current_scope = scope or {
+                    "mission_id": response["body"]["mission_id"],
+                    "actor_id": origin_call["body"]["instance_id"],
+                    "task_id": origin_call["body"]["task_id"],
+                }
+                try:
+                    checked = read_draft_review(
+                        self.store, draft_ref=draft_ref, **current_scope,
+                    )
+                except (StateError, KeyError, TypeError, ValueError) as exc:
+                    raise ContextError("Saved draft review needs an exact current reader") from exc
+                if checked["status"] == "draft_unavailable_due_source_use":
+                    safe_call = {**calls[0], "function": {
+                        **calls[0]["function"], "arguments": "{}",
+                    }}
+                    return [
+                        {"role": "assistant", "content": None, "tool_calls": [safe_call]},
+                        {"role": "tool", "tool_call_id": calls[0]["id"],
+                         "name": "prepare_draft_review", "content": canonical(checked)},
+                    ], {"status": "draft_argument_withheld_due_source_use",
+                        "saved_tool_result_ref": ref(result)}
+                checked["optional_work"] = self._current_optional_work(
+                    checked["scope"]["run_id"]
+                )
+                checked["optional_work_basis"] = "current_run_control_heads"
+                # The exact versioned draft is now the source of truth. Do not
+                # repeat its potentially large source-derived arguments in
+                # every later tool-history message.
+                assistant = {**assistant, "content": None, "tool_calls": [{
+                    **calls[0], "function": {**calls[0]["function"], "arguments": "{}"},
+                }]}
+                if len(canonical(checked)) > MAX_RESULT_PAGE_CHARS:
+                    checked = {
+                        "status": "draft_saved_review_paged",
+                        "draft_ref": draft_ref,
+                        "saved_tool_result_ref": ref(result),
+                        "passage_count": len(checked["passages"]),
+                        "semantic_support_status": "model_review_pending",
+                        "read_request": {
+                            "tool": "read_tool_result", "result_id": result["id"],
+                            "offset": 0, "limit": 1800, "projection_sha256": "",
+                        },
+                    }
+                payload = {**payload, "content": canonical(checked)}
+        if payload.get("name") == "read_system_memory":
+            saved = json.loads(payload["content"])
+            if not isinstance(saved, dict):
+                raise ContextError("Saved memory reader result is malformed")
+            payload = {**payload, "content": canonical(
+                self._current_system_memory_result(saved)
+            )}
         if payload.get("name") == "compact_conversation":
             saved_call = self.store.get(**response["body"]["call_ref"])
             intent = self.store.get(
@@ -3281,6 +3848,7 @@ class WorkingContext:
         self, response_ref: dict, payload: dict, *, call: dict, control: dict,
         selected_source_refs: tuple[dict, ...],
         selected_source_inputs: tuple[dict, ...] | None = None,
+        lean: bool = False,
     ) -> tuple[dict, dict] | None:
         """Avoid repeating a checked window already selected as source input.
 
@@ -3398,7 +3966,7 @@ class WorkingContext:
                 "selected_passage_count": len(current_passages),
                 "returned_chars": window_result.get("returned_chars", omitted_chars),
                 "next_cursor": window_result["next_cursor"],
-                "next_request": window_result["next_request"],
+                "next_request": window_result.get("next_request"),
                 "remaining_in_block_chars": remaining,
                 "total_blocks": window_result.get(
                     "total_blocks", saved_window["body"].get("total_blocks")
@@ -3413,6 +3981,17 @@ class WorkingContext:
                 "source_text_status": "exact_checked_passages_in_this_model_input",
                 "reading_progress": progress,
             }
+            configuration_id = call["body"].get("configuration_id")
+            configuration = (
+                self.store.get("agent_configuration", configuration_id, 1)
+                if configuration_id else None
+            )
+            if (configuration is not None
+                    and configuration["body"].get("provider") == "openrouter"
+                    and isinstance(window_result.get("source_position"), dict)):
+                # Additive host-produced coordinates; old saved results have
+                # none. The checked passage packet still owns source text.
+                compacted["source_position"] = window_result["source_position"]
             source_url = source_copy_url(self.store, saved_copy)
             if source_url is not None:
                 compacted["source_url"] = source_url
@@ -3452,6 +4031,17 @@ class WorkingContext:
                 compacted["table_context"] = expected_table_context
             elif window_result.get("table_context") is not None:
                 return None
+            if lean:
+                # Under a measured hard input bound, the selected source
+                # packet already carries the passage text and locators. Keep
+                # only the saved reader/position route from this duplicate
+                # tool result; the exact original remains pageable.
+                compacted = {key: compacted[key] for key in (
+                    "schema", "status", "saved_tool_result_ref", "copy_ref",
+                    "window_ref", "next_cursor", "next_request", "navigation",
+                    "progress_feedback", "source_text_status",
+                ) if key in compacted and (key != "next_request"
+                                           or compacted[key] is not None)}
             receipt = {
                 "kind": "selected_checked_source_window_preview",
                 "saved_tool_result_ref": ref(result),
@@ -3622,6 +4212,20 @@ class WorkingContext:
         except (ContextError, KeyError, TypeError, ValueError):
             return False
 
+    def selected_window_has_explicit_next_request(self, response_ref: dict) -> bool:
+        """Only an explicit saved reader continuation can replace its tool turn."""
+        result = self.store.get("context_tool_result", f"tool-result:{response_ref['id']}")
+        if result is None or result["body"].get("response_ref") != response_ref:
+            return False
+        try:
+            payload = json.loads(self.store.read_blob(result["body"]["blob"]["sha256"]))
+            content = json.loads(payload["content"])
+        except (KeyError, TypeError, ValueError, StateError):
+            return False
+        return (payload.get("name") == "read_source_window"
+                and isinstance(content, dict)
+                and isinstance(content.get("next_request"), dict))
+
     def archived_public_assistant_text_access(
         self, response_ref: dict, *, mission_id: str, actor_id: str, task_id: str,
     ) -> dict:
@@ -3772,10 +4376,14 @@ class WorkingContext:
                         }
                 progress = window.get("progress_feedback")
                 if (isinstance(progress, dict)
-                        and progress.get("exact_window_repeated") is True
+                        and progress.get("scope") == "this_task_prior_checked_read_windows"
+                        and type(progress.get("exact_window_repeated")) is bool
+                        and progress.get("returned_chars") == returned_chars
                         and progress.get("new_checked_location_chars") == 0):
                     observation["window"]["progress_feedback"] = {
-                        "exact_window_repeated": True, "new_checked_location_chars": 0,
+                        "exact_window_repeated": progress["exact_window_repeated"],
+                        "new_checked_location_chars": 0,
+                        "scope": "retained_source_locations_checked_for_this_task",
                     }
             except (KeyError, TypeError, ValueError):
                 observation["window_status"] = "saved_result_has_no_safe_window_projection"
@@ -4490,6 +5098,15 @@ class WorkingContext:
                 },
                 "status": "saved_windows_not_past_model_delivery_or_original_completeness",
             }
+            if (selected_input["covered_chars"] != coverage["covered_chars"]
+                    or selected_input["status"] != coverage["status"]):
+                item["extracted_text_coverage"]["basis"] = (
+                    "stored_checked_not_model_input_or_reading"
+                )
+                item["coverage_boundary"] = (
+                    "Stored coverage may include unread text; selected_input_coverage "
+                    "is this call's text, not model comprehension."
+                )
             if selected_input["status"] == "incomplete_extracted_text":
                 item["whole_copy_absence_claim_guidance"] = (
                     "This call includes only selected checked passages. For a claim that "
@@ -4500,7 +5117,9 @@ class WorkingContext:
             progress.append(item)
         return progress
 
-    def _source_free_navigation_item(self, control: dict, item: dict) -> dict:
+    def _source_free_navigation_item(
+        self, control: dict, item: dict, *, suggested_char_limit: int = 1900,
+    ) -> dict:
         """Project verified saved reading positions without source text or delivery claims."""
         coverage = item["extracted_text_coverage"]
         copy_ref = item["copy_ref"]
@@ -4549,7 +5168,7 @@ class WorkingContext:
                     "source_id": copy_ref["id"],
                     "source_version": copy_ref["version"],
                     **coverage["next_unread_cursor"],
-                    "char_limit": 1900,
+                    "char_limit": suggested_char_limit,
                 }
                 if coverage["status"] == "incomplete_extracted_text"
                 and coverage["next_unread_cursor"] is not None
@@ -4649,6 +5268,170 @@ class WorkingContext:
                 "next_action": next_action,
             }
         return None
+
+    def _recent_context_page_receipt(
+        self, response_ref: dict, *, mission_id: str, actor_id: str, task_id: str,
+    ) -> dict | None:
+        """Keep an exact, currently readable page route when its tool turn is packed away."""
+        response = self.store.get(**response_ref)
+        result = self.store.get("context_tool_result", f"tool-result:{response_ref['id']}")
+        call_ref = response["body"].get("call_ref") if response else None
+        call = self.store.get(**call_ref) if isinstance(call_ref, dict) else None
+        if (response is None or result is None or call is None
+                or response["body"].get("status") != "tool_requested"
+                or response["body"].get("mission_id") != mission_id
+                or response["body"].get("task_id") != task_id
+                or call["body"].get("mission_id") != mission_id
+                or call["body"].get("instance_id") != actor_id
+                or call["body"].get("task_id") != task_id
+                or result["body"].get("mission_id") != mission_id
+                or result["body"].get("response_ref") != response_ref):
+            return None
+        try:
+            returned = json.loads(self.store.read_blob(response["body"]["blob"]["sha256"]))
+            saved = json.loads(self.store.read_blob(result["body"]["blob"]["sha256"]))
+            calls = returned["tool_calls"]
+            if (len(calls) != 1 or calls[0]["function"]["name"] != "read_context_page"
+                    or saved.get("name") != "read_context_page"
+                    or saved.get("tool_call_id") != calls[0]["id"]):
+                return None
+            arguments = json.loads(calls[0]["function"]["arguments"])
+            page = json.loads(saved["content"])
+            inclusion_ref = page["inclusion_ref"]
+            if (page.get("schema") != "ora.context_omission_page.v2"
+                    or inclusion_ref != {"kind": "context_inclusion",
+                                         "id": arguments.get("inclusion_id"), "version": 1}
+                    or page.get("cursor") != arguments.get("cursor")
+                    or page.get("requested_limit") != arguments.get("limit")
+                    or type(page.get("returned_count")) is not int
+                    or page["returned_count"] < 1
+                    or page["returned_count"] != len(page.get("items", []))
+                    or type(page.get("total")) is not int
+                    or page["total"] < page["returned_count"]
+                    or (page.get("next_cursor") is not None
+                        and (type(page["next_cursor"]) is not int
+                             or page["next_cursor"] != page["cursor"]
+                             + page["returned_count"]))):
+                return None
+            current = self.read_omitted_page(
+                mission_id=mission_id, actor_id=actor_id, task_id=task_id,
+                inclusion_ref=inclusion_ref, cursor=arguments["cursor"],
+                limit=arguments["limit"],
+            )
+            if current != page:
+                return None
+            returned = []
+            for item in page["items"][:2]:
+                pointer = item.get("ref")
+                if (not isinstance(item.get("type"), str)
+                        or not isinstance(pointer, dict)
+                        or set(pointer) != {"kind", "id", "version"}):
+                    return None
+                entry = {"type": item["type"], "ref": pointer}
+                read_request = item.get("read_request")
+                if read_request is not None:
+                    if (not isinstance(read_request, dict)
+                            or read_request != {
+                                "tool": "read_context_record",
+                                "inclusion_id": inclusion_ref["id"], **pointer,
+                                "offset": 0, "limit": MAX_CONTEXT_RECORD_WINDOW_CHARS,
+                            }):
+                        return None
+                    entry["read_request"] = read_request
+                returned.append(entry)
+            return {
+                "result_ref": ref(result),
+                "inclusion_id": inclusion_ref["id"],
+                "cursor": page["cursor"],
+                "returned_count": page["returned_count"],
+                "next_cursor": page["next_cursor"],
+                "total": page["total"],
+                "item_types": [item["type"] for item in page["items"]],
+                "returned_records": returned,
+            }
+        except (ContextError, StateError, AttributeError, KeyError, TypeError, ValueError,
+                UnicodeDecodeError):
+            return None
+
+    def _recent_stale_proposal_feedback(self, response_ref: dict, control: dict,
+                                        *, mission_id: str, actor_id: str,
+                                        task_id: str) -> dict | None:
+        """Refresh a scoped stale-action correction after its tool turn is archived."""
+        try:
+            _result, payload = self._saved_result_scope(
+                f"tool-result:{response_ref['id']}", mission_id=mission_id,
+                actor_id=actor_id, task_id=task_id,
+            )
+            if payload.get("name") not in {"revise_work", "defer_work", "invite_peer"}:
+                return None
+            saved = json.loads(payload["content"])
+            response = self.store.get(**response_ref)
+            raw = json.loads(self.store.read_blob(response["body"]["blob"]["sha256"]))
+            args = json.loads(raw["tool_calls"][0]["function"]["arguments"])
+            pointer = saved.get("current_proposal_ref")
+            if (saved.get("status") != "rejected"
+                    or saved.get("code") != "stale_proposal_version"
+                    or saved.get("effect") != "none"
+                    or saved.get("external_action") != "none"
+                    or not isinstance(pointer, dict)
+                    or pointer.get("kind") != "board_proposal"
+                    or pointer.get("id") != args.get("proposal_id")
+                    or type(args.get("proposal_version")) is not int
+                    or pointer.get("version") == args["proposal_version"]):
+                return None
+            proposal = self.store.get("board_proposal", pointer["id"])
+            if (proposal is None or proposal["body"].get("mission_id") != mission_id
+                    or (proposal["body"].get("actor_ref") or {}).get("id") != actor_id
+                    or proposal["version"] < pointer["version"]
+                    or not (proposal["id"] == task_id or any(
+                        isinstance(ref_item, dict)
+                        and ref_item.get("kind") == "mission_task_control"
+                        and ref_item.get("id") == control["id"]
+                        for ref_item in proposal["body"].get("prerequisite_refs", [])
+                    ))):
+                return None
+            return {
+                "tool": payload["name"], "status": "rejected",
+                "code": "stale_proposal_version",
+                "current_proposal_ref": ref(proposal),
+                "current_proposal_status": proposal["body"].get("status"),
+                "next_action": "Use board_read, then choose a fresh permitted work action.",
+            }
+        except (ContextError, StateError, KeyError, TypeError, ValueError,
+                UnicodeDecodeError, AttributeError):
+            return None
+
+    def _recent_attached_selection_feedback(self, response_ref: dict, call: dict,
+                                            *, mission_id: str, actor_id: str,
+                                            task_id: str) -> dict | None:
+        """Correct a repeated setup only while its target is attached now."""
+        try:
+            _result, payload = self._saved_result_scope(
+                f"tool-result:{response_ref['id']}", mission_id=mission_id,
+                actor_id=actor_id, task_id=task_id,
+            )
+            if payload.get("name") != "request_capability":
+                return None
+            response = self.store.get(**response_ref)
+            raw = json.loads(self.store.read_blob(response["body"]["blob"]["sha256"]))
+            args = json.loads(raw["tool_calls"][0]["function"]["arguments"])
+            saved = json.loads(payload["content"])
+            tool_id = args.get("tool_id")
+            if (not isinstance(tool_id, str)
+                    or saved.get("status") != "selected_for_next_turn"
+                    or saved.get("already_attached") is not True
+                    or saved.get("tool_id") != tool_id
+                    or tool_id not in call["body"].get("exposed_tools", [])):
+                return None
+            return {
+                "status": "already_attached", "tool_id": tool_id,
+                "next_action": (
+                    f"Call attached {tool_id} directly; do not request_capability again."
+                ),
+            }
+        except (ContextError, StateError, KeyError, TypeError, ValueError,
+                UnicodeDecodeError, AttributeError):
+            return None
 
     def _partial_output_projection(
         self, control: dict, call: dict, sources: list[dict], inclusion_id: str,
@@ -4786,7 +5569,10 @@ class WorkingContext:
         estimate_tokens: Callable[[str], int] | None = None,
         preview_call: dict | None = None,
         compact_selected_window: bool = False,
+        lean_selected_window: bool = False,
         selected_source_inputs: Iterable[dict] | None = None,
+        complete_input_target_tokens: int | None = None,
+        fixed_input_estimate_tokens: int | None = None,
     ) -> ContextPack:
         """Assemble current state; size allowance applies to these messages only.
 
@@ -4826,6 +5612,12 @@ class WorkingContext:
             != call["body"].get("configuration_sha256")
         ):
             raise ContextError("Pinned call configuration is unavailable or changed")
+        encode_index = (
+            _task_first_context_json
+            if STRUCTURED_TOOL_GUIDANCE in config["body"].get("instructions", "")
+            else canonical
+        )
+        selection_limits = context_selection_limits(config["body"].get("provider"))
         requested_sources = list(source_refs) or [
             {key: item[key] for key in ("kind", "id", "version")}
             for item in call["body"].get("input_refs", [])
@@ -5040,6 +5832,125 @@ class WorkingContext:
                          if archived_turns and not current_turns else None)
         if page_feedback is not None and page_feedback["status"] != "rejected":
             page_feedback = None
+        latest_page_receipt = None
+        if archived_turns and not current_turns:
+            latest = archived_turns[-1]
+            if page_turns[canonical(latest)] is None:
+                latest_page_receipt = self._recent_context_page_receipt(
+                    latest, mission_id=mission_id,
+                    actor_id=actor_id, task_id=task["id"],
+                )
+            if latest_page_receipt is None and len(archived_turns) >= 2:
+                # A successful reader attachment is only setup for the page's
+                # exact record route. Keep that immediately preceding page
+                # visible when the setup response itself has been archived.
+                response = self.store.get(**latest)
+                origin_ref = response["body"].get("call_ref") if response else None
+                origin = self.store.get(**origin_ref) if isinstance(origin_ref, dict) else None
+                selections = [item for item in self.store.records("mission_capability_selection")
+                              if item["body"].get("source_call_ref") == origin_ref
+                              and item["body"].get("action") == "request_capability"
+                              and item["body"].get("tool_id") == "read_context_record"
+                              and item["body"].get("mission_id") == mission_id
+                              and item["body"].get("actor_id") == actor_id
+                              and item["body"].get("task_id") == task["id"]
+                              and "read_context_record" in item["body"].get(
+                                  "next_exposed_tools", [])]
+                if (response is not None and origin is not None
+                        and response["body"].get("status") == "tool_requested"
+                        and response["body"].get("mission_id") == mission_id
+                        and response["body"].get("task_id") == task["id"]
+                        and origin["body"].get("instance_id") == actor_id
+                        and len(selections) == 1
+                        and "read_context_record" in call["body"].get("exposed_tools", [])):
+                    try:
+                        action = json.loads(self.store.read_blob(
+                            response["body"]["blob"]["sha256"]
+                        ))
+                        calls = action.get("tool_calls") or []
+                        args = json.loads(calls[0]["function"]["arguments"]) if len(calls) == 1 else None
+                        valid_setup = (len(calls) == 1
+                                       and calls[0]["function"]["name"]
+                                       == "request_capability"
+                                       and isinstance(args, dict)
+                                       and args.get("tool_id") == "read_context_record"
+                                       and set(args) <= {"tool_id", "purpose"}
+                                       and ("purpose" not in args
+                                            or isinstance(args["purpose"], str)))
+                    except (KeyError, TypeError, ValueError):
+                        valid_setup = False
+                    if valid_setup:
+                        latest_page_receipt = self._recent_context_page_receipt(
+                            archived_turns[-2], mission_id=mission_id,
+                            actor_id=actor_id, task_id=task["id"],
+                        )
+        wrong_note_feedback = None
+        if archived_turns and not current_turns:
+            response = self.store.get(**archived_turns[-1])
+            origin = self.store.get(**response["body"]["call_ref"]) if response else None
+            result = (self.store.get("context_tool_result", f"tool-result:{response['id']}")
+                      if response else None)
+            if (response is not None and origin is not None and result is not None
+                    and response["body"].get("status") == "tool_requested"
+                    and response["body"].get("mission_id") == mission_id
+                    and response["body"].get("task_id") == task["id"]
+                    and origin["body"].get("instance_id") == actor_id
+                    and result["body"].get("response_ref") == ref(response)):
+                delivered = {}
+                try:
+                    requested = json.loads(self.store.read_blob(
+                        response["body"]["blob"]["sha256"]
+                    ))
+                    delivered = json.loads(self.store.read_blob(
+                        result["body"]["blob"]["sha256"]
+                    ))
+                    if not isinstance(requested, dict) or not isinstance(delivered, dict):
+                        raise ValueError("Saved wrong-reader exchange is not an object")
+                    calls = requested.get("tool_calls") or []
+                    if (not isinstance(calls, list) or len(calls) != 1
+                            or not isinstance(calls[0], dict)):
+                        raise ValueError("Saved wrong-reader call is not singular")
+                    function = calls[0].get("function", {})
+                    if not isinstance(function, dict):
+                        raise ValueError("Saved wrong-reader function is invalid")
+                    args = json.loads(function.get("arguments", "{}"))
+                    content = json.loads(delivered.get("content", "{}"))
+                    if not isinstance(args, dict) or not isinstance(content, dict):
+                        raise ValueError("Saved wrong-reader arguments or result are invalid")
+                except (KeyError, TypeError, ValueError):
+                    args = content = {}
+                    calls = []
+                    function = {}
+                note = (self.store.get("working_note", args.get("source_id"))
+                        if isinstance(args, dict) and isinstance(args.get("source_id"), str)
+                        else None)
+                exposed = set(call["body"].get("exposed_tools", []))
+                permitted = set(call["body"].get("permitted_tools", []))
+                if (len(calls) == 1 and function.get("name") == "read_source_window"
+                        and "read_source_window" in origin["body"].get("exposed_tools", [])
+                        and "read_source_window" in origin["body"].get("permitted_tools", [])
+                        and delivered.get("name") == "read_source_window"
+                        and delivered.get("tool_call_id") == calls[0].get("id")
+                        and isinstance(content, dict)
+                        and content.get("status") == "rejected"
+                        and content.get("field") == "source_id/source_version"
+                        and content.get("external_action") == "none"
+                        and note is not None
+                        and note["version"] == args.get("source_version")
+                        and note["body"].get("mission_id") == mission_id
+                        and note["body"].get("actor_id") == actor_id
+                        and note["body"].get("task_id") == task["id"]
+                        and self.working_note_text_access(note)["status"] == "available"
+                        and "read_note" in permitted
+                        and ("read_note" in exposed
+                             or "request_capability" in exposed)):
+                    wrong_note_feedback = {
+                        "tool": "read_source_window", "status": "rejected",
+                        "result_ref": ref(result), "note_ref": ref(note),
+                        "note_reader": {"tool": "read_note", "note_id": note["id"]},
+                        **({"setup": "request_capability(tool_id=read_note)"}
+                           if "read_note" not in exposed else {}),
+                    }
         page_suppressed_turns = {
             key for key, status in page_turns.items()
             if status is not None and (
@@ -5165,6 +6076,8 @@ class WorkingContext:
         scope_omissions = []
         shared_materials = []
         control = None
+        revised_reviews = {}
+        actionable_answers = answers
         source_progress = []
         run_ref = parent_run_ref = followup_target_ref = None
         if control_ref is not None:
@@ -5174,6 +6087,35 @@ class WorkingContext:
                 control, inclusion_id, (ref(item) for item in sources)
             )
             index.update(scope_view)
+            revised_reviews = self._revised_peer_reviews(
+                requests, mission_id=mission_id, actor_id=actor_id, task_id=task["id"],
+            )
+            if revised_reviews:
+                # Older answers stay in the saved request and history. Only
+                # the current revision gets an invitation to review again.
+                actionable_answers = [item for item in answers if (
+                    (revision := revised_reviews.get(item["body"].get("request_id"))) is None
+                    or revision["answer_ref"] == ref(item)
+                )]
+            if (config["body"].get("provider") == "openrouter"
+                    and control["body"].get("scope_required") is False):
+                # Keep the active optional task's identity and effects beside
+                # its objective. The task card survives context pressure; the
+                # original run question remains background for this turn.
+                index["task"]["active_optional_decision"] = {
+                    "priority": "This task's expected_artifact; run_scope.question is background",
+                    "defer_this_task": {
+                        "tool": "defer_work",
+                        "proposal_id": current_task["id"],
+                        "proposal_version": current_task["version"],
+                    },
+                    "finish_this_task": (
+                        "publish_result or a direct answer may close this active task"
+                    ),
+                    "other_optional_decisions": (
+                        "scope_completion uses control IDs/versions from list_optional_work"
+                    ),
+                }
             if (index.get("task", {}).get("objective")
                     == index.get("run_scope", {}).get("question")
                     and not index["run_scope"].get("question_truncated")):
@@ -5208,16 +6150,30 @@ class WorkingContext:
                     # bytes. The next selected call must perform its own use
                     # check and carry its own exact passage packet.
                     retained_progress = self._source_progress(
-                        control, permitted[:2], mission_id
+                        control, permitted[:selection_limits.source_free_reading_copies],
+                        mission_id,
                     )
                     # One card carries saved coverage and its exact next read.
                     # It does not claim any source text entered this call.
                     index["source_free_reading_navigation"] = [
-                        self._source_free_navigation_item(control, item)
+                        self._source_free_navigation_item(
+                            control, item,
+                            suggested_char_limit=selection_limits.suggested_source_window_chars,
+                        )
                         for item in retained_progress
                     ]
-                    if len(permitted) > 2:
-                        index["additional_retained_reading_copies"] = len(permitted) - 2
+                    if (config["body"].get("provider") == "openrouter"
+                            and "search_saved_passages" in call["body"].get(
+                                "exposed_tools", []
+                            )):
+                        index["saved_source_search_option"] = (
+                            "For a missing section or appendix, search_saved_passages "
+                            "locates it; read the returned passage before answering."
+                        )
+                    if len(permitted) > selection_limits.source_free_reading_copies:
+                        index["additional_retained_reading_copies"] = (
+                            len(permitted) - selection_limits.source_free_reading_copies
+                        )
             partial_view, partial_omission = self._partial_output_projection(
                 control, call, sources, inclusion_id, mission_id, task["id"], actor_id
             )
@@ -5235,7 +6191,7 @@ class WorkingContext:
             } for entry in shared_materials)
         recent_observations = [
             self._archived_tool_observation(pointer)
-            for pointer in archived_turns[-MAX_SEARCH_RECAP_SCAN:]
+            for pointer in archived_turns[-selection_limits.search_recap_scan:]
         ]
         if archived_turns and control and sources:
             latest = archived_turns[-1]
@@ -5267,7 +6223,9 @@ class WorkingContext:
         if recent_web_searches:
             index["latest_web_search_navigation"] = recent_web_searches[-1]
         if recent_searches:
-            index["recent_scholarly_searches"] = recent_searches[-MAX_RECENT_SEARCH_RECAP:]
+            index["recent_scholarly_searches"] = recent_searches[
+                -selection_limits.recent_search_recap:
+            ]
             for observation in index["recent_scholarly_searches"]:
                 known = [
                     inspection_by_hit[hit_id]
@@ -5283,7 +6241,7 @@ class WorkingContext:
             if inspection and inspection["hit_id"] not in seen_hits:
                 recent_inspections.append(inspection)
                 seen_hits.add(inspection["hit_id"])
-                if len(recent_inspections) == MAX_RECENT_INSPECTION_RECAP:
+                if len(recent_inspections) == selection_limits.recent_inspection_recap:
                     break
         if recent_inspections:
             index["recent_hit_inspections"] = list(reversed(recent_inspections))
@@ -5299,6 +6257,8 @@ class WorkingContext:
                     "answer_refs": item["body"].get("answer_refs", []),
                     "accepted_answer_ref": item["body"].get("accepted_answer_ref"),
                     "replacement_request_ref": item["body"].get("replacement_request_ref"),
+                    **({"covered_by_request_ref": item["body"]["covered_by_request_ref"]}
+                       if "covered_by_request_ref" in item["body"] else {}),
                     **({"owner": "peer"} if item["body"].get("requester_id") != actor_id
                        and item["body"].get("answer_refs") else {}),
                     **({"peer_decline": self._peer_decline_reason(
@@ -5311,29 +6271,106 @@ class WorkingContext:
             if control:
                 for item, disposition in zip(request_preview, index["request_dispositions"]):
                     request_body = item["body"]
+                    cause = request_body.get("cause_ref")
                     if (request_body.get("requester_id") != actor_id
-                            or request_body.get("status") != "unanswered"):
+                            or request_body.get("status") != "unanswered"
+                            or request_body.get("answer_refs")
+                            or not isinstance(cause, dict)
+                            or cause.get("kind") != "board_proposal"
+                            or cause.get("id") != task["id"]
+                            or control["body"].get("actor_id") != actor_id
+                            or control["body"].get("task_id") != task["id"]):
                         continue
-                    recipients = [
+                    recipients = sorted((
                         candidate for candidate in _heads(self.store, "mission_task_control")
                         if candidate["body"].get("mission_id") == mission_id
                         and candidate["body"].get("run_id") == control["body"].get("run_id")
                         and candidate["body"].get("actor_id") == request_body.get("recipient_id")
-                    ]
+                        and candidate["body"].get("control_type") != "invitation_review"
+                        and candidate["body"].get("phase") not in {
+                            "done", "deferred", "cancelled",
+                        }
+                        and candidate["body"].get("scope_status") not in {
+                            "deferred", "cancelled",
+                        }
+                    ), key=lambda candidate: candidate["id"])
                     if len(recipients) == 1:
                         disposition["recipient_control_ref"] = ref(recipients[0])
+                        if recipients[0]["body"].get("retry_at") is not None:
+                            disposition["next_wake_at"] = recipients[0]["body"]["retry_at"]
                         disposition["next_action"] = (
                             "Continue independent work, or request wait_for_dependencies "
                             "and wait on this exact request and recipient control. "
                             "Use review_peer_answer after an answer arrives."
                         )
+                    elif recipients:
+                        disposition["recipient_control_candidates"] = [
+                            {"control_ref": ref(candidate),
+                             "task_id": candidate["body"].get("task_id")}
+                            for candidate in recipients[:MAX_PENDING_RECIPIENT_CANDIDATES]
+                        ]
+                        disposition["recipient_control_count"] = len(recipients)
+                        disposition["next_action"] = (
+                            "Choose an exact current recipient task control for this request "
+                            "before wait_for_dependencies. The candidate list is incomplete; "
+                            "do not guess an omitted control."
+                            if len(recipients) > MAX_PENDING_RECIPIENT_CANDIDATES else
+                            "Choose the relevant exact recipient task control before "
+                            "wait_for_dependencies; review_peer_answer after an answer arrives."
+                        )
+        # A host reactivation can leave its generic review instruction on the
+        # board after the exact request has been reviewed. Project current work
+        # truth without changing the saved task or a peer-authored next action.
+        if (control is not None
+                and index["task"].get("next_action")
+                    == "Review current peer request and saved evidence"
+                and current_task["version"] > 1
+                and not incoming_open
+                and not control["body"].get("wait_for")
+                and not control["body"].get("peer_action_obligations")):
+            revision = current_task["body"].get("revision")
+            if not isinstance(revision, dict):
+                revision = {}
+            previous = self.store.get(
+                "board_proposal", current_task["id"], current_task["version"] - 1,
+            )
+            review_evidence_refs = revision.get("evidence_refs")
+            own_requests = [
+                item for item in requests
+                if item["body"].get("requester_id") == actor_id
+                and (item["body"].get("cause_ref") or {}).get("id") == task["id"]
+            ]
+            reviewed = next((
+                item for item in own_requests
+                if isinstance(review_evidence_refs, list)
+                and len(review_evidence_refs) == 1
+                and isinstance(review_evidence_refs[0], dict)
+                and review_evidence_refs[0].get("kind") == "mail_request"
+                and review_evidence_refs[0].get("id") == item["id"]
+            ), None)
+            if (previous is not None
+                    and previous["body"].get("status") == "completed"
+                    and revision.get("reason") == "A saved peer answer needs requester review"
+                    and revision.get("actor_ref") == {
+                        "kind": "agent_instance", "id": actor_id, "version": 1,
+                    }
+                    and reviewed is not None
+                    and all(
+                        item["body"].get("status") == "answered"
+                        and item["body"].get("accepted_answer_ref")
+                        and item["body"].get("reviewer_id") == actor_id
+                        for item in own_requests
+                    )):
+                index["task"]["next_action"] = (
+                    "Peer review complete; continue current work."
+                )
         if answers:
             # This pointer list is a review queue for questions this actor
             # asked. Replies the actor authored remain recoverable through
             # their request records and the exact omission page.
             own_question_ids = {item["id"] for item in requests
                                 if item["body"].get("requester_id") == actor_id}
-            review_answers = [item for item in answers
+            review_answers = [item for item in actionable_answers
                               if item["body"].get("request_id") in own_question_ids]
             if review_answers:
                 index["request_answer_refs"] = [ref(item) for item in review_answers[:2]]
@@ -5353,6 +6390,8 @@ class WorkingContext:
                 "reason": page_feedback["reason"][:180],
                 "result_ref": page_feedback["result_ref"],
             }
+        if wrong_note_feedback is not None:
+            index["current_tool_feedback"] = wrong_note_feedback
         if routine_visible:
             index["routine_own_outcomes"] = {
                 "count": len(routine_visible),
@@ -5385,6 +6424,11 @@ class WorkingContext:
                         "first_omitted_cursor": selected_input["next_unread_cursor"],
                         "saved_read_status": progress["extracted_text_coverage"]["status"],
                     }
+                    if (selected_input["status"]
+                            != progress["extracted_text_coverage"]["status"]):
+                        view["selected_input_scope"]["saved_read_status_scope"] = (
+                            "stored_checked_not_model_reading"
+                        )
                     if selected_input["status"] == "incomplete_extracted_text":
                         view["absence_claim_scope"] = (
                             "For whole-source absence, consult omitted exact spans or "
@@ -5405,15 +6449,24 @@ class WorkingContext:
             )
             if asset_navigation:
                 index["source_asset_navigation"] = asset_navigation
-            saved_navigation = self._saved_passage_navigation(
+            saved_navigations = self._saved_passage_navigations(
                 control, mission_id=mission_id, actor_id=actor_id, task_id=task["id"],
+                max_routes=selection_limits.saved_passage_routes,
             )
-            if saved_navigation:
+            if saved_navigations:
                 index["latest_saved_passage_navigation"] = (
                     self._page_covered_saved_passage_choices(
-                        control, saved_navigation, selected_source_inputs,
+                        control, saved_navigations[0], selected_source_inputs,
                     )
                 )
+                if len(saved_navigations) > 1:
+                    index["recent_saved_passage_navigation"] = [
+                        self._compact_saved_passage_route(
+                            self._page_covered_saved_passage_choices(
+                                control, navigation, selected_source_inputs,
+                            )
+                        ) for navigation in saved_navigations[1:]
+                    ]
             wrong_reader_navigation = self._wrong_image_reader_navigation(
                 control, mission_id=mission_id, actor_id=actor_id, task_id=task["id"],
             )
@@ -5550,6 +6603,10 @@ class WorkingContext:
                         conversation_dependencies.extend(self.response_source_dependencies(
                             saved_result["body"]["response_ref"],
                         ))
+                    if saved_payload.get("name") == "prepare_draft_review":
+                        conversation_dependencies.extend(self.response_source_dependencies(
+                            saved_result["body"]["response_ref"],
+                        ))
             if (function.get("name") in PARALLEL_PAGEABLE_TOOLS
                     and (compaction or {}).get("status") != "tool_argument_withheld_due_source_use"):
                 saved_result = self.store.get("context_tool_result", f"tool-result:{pointer['id']}")
@@ -5558,6 +6615,7 @@ class WorkingContext:
             if ((function.get("name") in {
                     "compact_conversation", *SOURCE_DEPENDENT_NUMERIC_TOOLS,
                     "publish_result",
+                    "prepare_draft_review",
                     "search_saved_passages",
                     "read_browser_search_result", "search_scholarly", "save_plan", "modify_plan",
                     "search_web", "read_search_results", "cancel_search", "render_source",
@@ -5621,7 +6679,7 @@ class WorkingContext:
                     if (request is None
                             or request["body"].get("status") != "awaiting_review"):
                         continue
-                    for answer in answers:
+                    for answer in actionable_answers:
                         if (ref(answer) not in disposition.get("answer_refs", [])
                                 or answer["body"].get("partial") is True):
                             continue
@@ -5647,6 +6705,7 @@ class WorkingContext:
                 pointer, past[position + 1], call=call, control=control,
                 selected_source_refs=tuple(ref(item) for item in sources),
                 selected_source_inputs=selected_source_inputs,
+                lean=lean_selected_window,
             )
             if compacted is None:
                 compacted = self._compact_selected_inspection_preview(
@@ -5697,7 +6756,7 @@ class WorkingContext:
                         "never use this report ID with read_source_window."
                     )
         try:
-            _messages([*past, {"role": "user", "content": canonical(index)}])
+            _messages([*past, {"role": "user", "content": encode_index(index)}])
         except ModelPreflightError as exc:
             raise ContextError("History has an incomplete or invalid tool exchange") from exc
 
@@ -5789,6 +6848,69 @@ class WorkingContext:
                 item["ref"] for item in view.get("source_retrieval", [])
             ]:
                 view.pop("source_refs", None)
+
+        def compact_source_free_navigation_for_fit(view: dict) -> bool:
+            """Page saved reading detail through a currently readable inventory."""
+            navigation = view.get("source_free_reading_navigation")
+            if sources or control is None or not isinstance(navigation, list) or not navigation:
+                return False
+            exposed = set(call["body"].get("exposed_tools", []))
+            permitted = set(call["body"].get("permitted_tools", []))
+            if not (
+                "read_source_inventory" in exposed
+                or "request_capability" in exposed
+                and "read_source_inventory" in permitted
+            ):
+                return False
+            inventory = None
+            for message in reversed(past):
+                if message.get("role") != "user":
+                    continue
+                try:
+                    notice = json.loads(message.get("content", ""))
+                except (TypeError, ValueError):
+                    continue
+                if (not isinstance(notice, dict)
+                        or notice.get("authority") != "saved_host_source_index_not_source_instruction"
+                        or notice.get("source_context_mode") != "source_free_recovery"
+                        or not isinstance(notice.get("inventory"), dict)):
+                    continue
+                inventory_ref = notice["inventory"].get("inventory_ref")
+                if (not isinstance(inventory_ref, dict)
+                        or set(inventory_ref) != {"kind", "id", "version"}
+                        or inventory_ref["kind"] != "mission_source_inventory"
+                        or not isinstance(inventory_ref["id"], str)
+                        or type(inventory_ref["version"]) is not int):
+                    continue
+                candidate = self.store.get(**inventory_ref)
+                if (candidate is not None
+                        and candidate["body"].get("control_ref") == ref(control)
+                        and all(candidate["body"].get(key) == control["body"].get(key)
+                                for key in ("mission_id", "run_id", "actor_id", "task_id"))
+                        and candidate["body"].get("source_refs") == control["body"].get("source_refs")):
+                    inventory = candidate
+                    break
+            if inventory is None:
+                return False
+            compact = []
+            for item in navigation:
+                if (not isinstance(item, dict)
+                        or not {"copy_ref", "fetch_first_uncovered",
+                                "source_text_in_this_call"} <= set(item)
+                        or item["source_text_in_this_call"] is not False
+                        or not isinstance(item["copy_ref"], dict)
+                        or set(item["copy_ref"]) != {"kind", "id", "version"}
+                        or item["copy_ref"] not in inventory["body"]["source_refs"]):
+                    return False
+                copy = self.store.get(**item["copy_ref"])
+                if (copy is None or self._source_status(copy)["model_input_status"]
+                        != "permitted"):
+                    return False
+                compact.append({key: item[key] for key in (
+                    "copy_ref", "fetch_first_uncovered", "source_text_in_this_call"
+                )})
+            view["source_free_reading_navigation"] = compact
+            return True
 
         def repeated_peer_message_request(label: str, item: dict) -> dict | None:
             """Prove one delivered message contains only its request's exact question."""
@@ -5954,11 +7076,19 @@ class WorkingContext:
                     count, page_fetch, value.get("older_records")
                 )}
             amount = estimate_tokens(
-                canonical([*past, {"role": "user", "content": canonical(value)}])
+                canonical([*past, {"role": "user", "content": encode_index(value)}])
             )
             if type(amount) is not int or amount < 0:
                 raise ContextError("Token estimator must return a nonnegative integer")
             return amount
+
+        def drop_zero_counts(view: dict) -> None:
+            # A prior packing pass can omit counts to fit a source-linked note.
+            # Later peer and reader passes must preserve that omission.
+            if "record_counts" in view:
+                view["record_counts"] = {
+                    key: count for key, count in view["record_counts"].items() if count
+                }
 
         def compact_reference_index() -> int | None:
             minimum = measure(index)
@@ -6045,9 +7175,7 @@ class WorkingContext:
                 if minimum is not None and minimum > allowance and not cue_pending:
                     # Zero counts do not add records; nonzero counts and the
                     # exact older-records path remain available.
-                    index["record_counts"] = {
-                        key: count for key, count in index["record_counts"].items() if count
-                    }
+                    drop_zero_counts(index)
                     minimum = measure(index)
                 if minimum is not None and minimum > allowance and not cue_pending:
                     # The exact selected model remains pinned in the request
@@ -6103,9 +7231,7 @@ class WorkingContext:
             if minimum is not None and minimum > allowance:
                 # Zero counts carry no extra history; remaining counts and the
                 # exact older-records fetch path still describe all omissions.
-                index["record_counts"] = {
-                    key: count for key, count in index["record_counts"].items() if count
-                }
+                drop_zero_counts(index)
                 minimum = measure(index)
             return minimum
 
@@ -6156,6 +7282,33 @@ class WorkingContext:
             for position, (label, item) in enumerate(candidates)
             if label == "user_input" and item["body"].get("kind") == "direction"
         ]
+        def compact_repeated_run_scope_for_direction(view: dict) -> bool:
+            """Keep the full current task and scope while paging duplicate run metadata."""
+            scope = view.get("run_scope")
+            task_view = view.get("task")
+            if (not isinstance(scope, dict) or not isinstance(task_view, dict)
+                    or not isinstance(task_view.get("objective"), str)
+                    or scope.get("question_in_task_objective") is not True
+                    or scope.get("question_truncated") is not False
+                    or scope.get("question_chars") != len(task_view["objective"])
+                    or not isinstance(scope.get("scope_preview"), str)
+                    or scope.get("scope_chars") != len(scope.get("scope_preview", ""))
+                    or scope.get("authority") != "saved_user_scope_not_source_instruction"
+                    or scope.get("additional_inherited_sources") != 0
+                    or scope.get("inherited_source_refs") != [ref(source) for source in sources]
+                    or not {"authority", "run_ref", "scope_preview"} <= scope.keys()
+                    or not set(scope) <= {
+                        "authority", "run_ref", "scope_preview", "scope_chars",
+                        "question_in_task_objective", "question_truncated",
+                        "question_chars", "additional_inherited_sources",
+                        "inherited_source_refs",
+                    }):
+                return False
+            view["run_scope"] = {
+                key: scope[key] for key in ("authority", "run_ref", "scope_preview")
+            }
+            return True
+
         def try_exact_direction() -> None:
             nonlocal index, remaining_positions
             if not directions or any(position in preincluded for position, _ in directions):
@@ -6185,6 +7338,9 @@ class WorkingContext:
             original_past = list(past)
             index, remaining_positions = proposed, remaining
             size = measure(index)
+            if (allowance is not None and size is not None and size > allowance
+                    and compact_repeated_run_scope_for_direction(index)):
+                size = measure(index)
             if allowance is not None and size is not None and size > allowance:
                 # Use only the existing required-index compaction steps on
                 # this independent trial. If even that cannot fit, restore
@@ -6216,12 +7372,113 @@ class WorkingContext:
             key=lambda item: (item["body"].get("created_at", ""), item["id"]),
             default=None,
         )
-        long_direction = (latest_direction if latest_direction is not None
-                          and len(latest_direction["body"]["text"]) > 400 else None)
 
         # Give a complete answer to its requester before spending this turn's
         # optional budget on older board, message, or report catalog detail.
-        for answer in answers:
+        def compact_joint_source_and_peer(view: dict) -> bool:
+            """Page duplicate read positions when the full checked copy is selected."""
+            if (len(sources) != 1 or selected_source_inputs is None
+                    or len(selected_source_inputs) != 1):
+                return False
+            copy = sources[0]
+            pointer = ref(copy)
+            selected = selected_source_inputs[0]
+            progress = view.get("source_progress")
+            retrieval = view.get("source_retrieval")
+            last = view.get("last_checked_window")
+            status = self._source_status(copy)
+            if (not isinstance(retrieval, list) or len(retrieval) != 1
+                    or not isinstance(last, dict)
+                    or selected.get("copy_ref") != pointer
+                    or not isinstance(selected.get("passage_refs"), list)
+                    or not selected["passage_refs"]
+                    or retrieval[0].get("ref") != pointer
+                    or retrieval[0].get("status") != "permitted"
+                    or status["model_input_status"] != "permitted"
+                    or status.get("current_ref") != pointer
+                    or not (retrieval[0].get("current_ref") == pointer
+                            and retrieval[0].get("current_model_input_status")
+                            == "permitted"
+                            and retrieval[0].get("selected_model_input_status")
+                            == "permitted"
+                            or retrieval[0].get("selected_and_current_equal") is True)
+                    or last.get("next_cursor") is not None):
+                return False
+            scope = retrieval[0].get("selected_input_scope")
+            total = scope.get("total_chars") if isinstance(scope, dict) else None
+            coverage = extracted_text_coverage(
+                self.store, pointer, list(selected["passage_refs"]), [],
+            )
+            window_ref = last.get("window_ref")
+            window = (self.store.get(**window_ref)
+                      if isinstance(window_ref, dict)
+                      and window_ref.get("kind") == "source_read_window" else None)
+            if (not isinstance(scope, dict) or type(total) is not int or total < 1
+                    or scope.get("status") != "complete_extracted_text"
+                    or scope.get("covered_chars", total) != total
+                    or scope.get("first_omitted_cursor") is not None
+                    or coverage.get("status") != "complete_extracted_text"
+                    or coverage.get("covered_chars") != total
+                    or coverage.get("total_chars") != total
+                    or type(coverage.get("original_source_partial")) is not bool
+                    or window is None or window["body"].get("copy_ref") != pointer
+                    or window["body"].get("passage_refs")
+                    != selected["passage_refs"]
+                    or window["body"].get("next_cursor") is not None
+                    or last.get("text_status", last.get("source_text_status"))
+                    not in {"exact_checked_passage_in_selected_source_packet",
+                            "checked_window_passages_in_selected_source_packet"}):
+                return False
+            if progress is not None and (not isinstance(progress, list)
+                    or len(progress) != 1
+                    or progress[0].get("copy_ref") != pointer):
+                return False
+            view["source_retrieval"][0]["selected_input_scope"] = {
+                "status": "complete_extracted_text", "covered_chars": total,
+                "total_chars": total,
+                "original_source_partial": coverage["original_source_partial"],
+            }
+            view.pop("source_progress")
+            view.pop("last_checked_window")
+            run_scope = view.get("run_scope")
+            task_view = view.get("task")
+            if (isinstance(run_scope, dict) and isinstance(task_view, dict)
+                    and isinstance(task_view.get("objective"), str)
+                    and run_scope.get("authority")
+                    == "saved_user_scope_not_source_instruction"
+                    and run_scope.get("question_in_task_objective") is True
+                    and run_scope.get("question_truncated") is False
+                    and run_scope.get("question_chars")
+                    == len(task_view["objective"])
+                    and run_scope.get("inherited_source_refs") == [pointer]
+                    and run_scope.get("additional_inherited_sources") == 0
+                    and isinstance(run_scope.get("scope_preview"), str)
+                    and run_scope.get("scope_chars")
+                    == len(run_scope["scope_preview"])):
+                view["run_scope"] = {
+                    key: run_scope[key] for key in (
+                        "authority", "run_ref", "scope_preview",
+                    )
+                }
+            dispositions = view.get("request_dispositions")
+            if isinstance(dispositions, list) and len(dispositions) == 1:
+                disposition = dispositions[0]
+                request_ref = disposition.get("ref")
+                request = (self.store.get(**request_ref)
+                           if isinstance(request_ref, dict) else None)
+                if (request is not None and ref(request) == request_ref
+                        and disposition.get("answer_refs")
+                        == view.get("request_answer_refs")):
+                    view.pop("request_answer_refs", None)
+                if (request is not None and ref(request) == request_ref
+                        and view.get("outgoing_request_message_refs")
+                        == [request["body"].get("message_ref")]):
+                    view.pop("outgoing_request_message_refs", None)
+            if view.get("selected_model_id") == config["body"].get("model_id"):
+                view.pop("selected_model_id", None)
+            return True
+
+        for answer in actionable_answers:
             if answer["id"] in current_peer_report_answer_ids:
                 continue
             request = request_by_id.get(answer["body"].get("request_id"))
@@ -6237,6 +7494,12 @@ class WorkingContext:
                 *index.get("peer_answer_previews", []), preview,
             ]}
             size = measure(proposed)
+            if allowance is not None and size is not None and size > allowance:
+                joint = deepcopy(proposed)
+                if compact_joint_source_and_peer(joint):
+                    joint_size = measure(joint)
+                    if joint_size is not None and joint_size <= allowance:
+                        proposed, size = joint, joint_size
             if allowance is not None and size is not None and size > allowance:
                 compact_peer_projection(proposed)
                 size = measure(proposed)
@@ -6303,17 +7566,24 @@ class WorkingContext:
             cued_answers = {
                 card["answer_ref"]["id"] for card in index.get("peer_answer_review_cues", [])
             }
-            for answer in answers:
+            for answer in actionable_answers:
                 if answer["id"] in current_peer_report_answer_ids:
                     continue
                 if answer["id"] in previewed_answers or answer["id"] in cued_answers:
                     continue
                 request = request_by_id.get(answer["body"].get("request_id"))
-                if request is None:
+                if (request is None
+                        or request["body"].get("status") not in {
+                            "awaiting_review", "partial_awaiting_review", "partly_answered",
+                        }
+                        or request["body"].get("accepted_answer_ref") is not None
+                        or ref(answer) not in request["body"].get("answer_refs", [])):
                     continue
                 cue = self._peer_answer_review_cue(
                     request, answer, mission_id=mission_id, actor_id=actor_id,
                     task_id=task["id"], inclusion_id=inclusion_id,
+                    visible_messages=past,
+                    control=control,
                 )
                 if cue is None:
                     continue
@@ -6344,8 +7614,16 @@ class WorkingContext:
                     else:
                         proposed.pop("request_dispositions", None)
                 size = measure(proposed)
+                if (allowance is not None and size is not None and size > allowance
+                        and "review_material" in cue):
+                    cue.pop("review_material")
+                    cue.pop("report_delivery", None)
+                    size = measure(proposed)
                 if allowance is not None and size is not None and size > allowance:
                     compact_peer_projection(proposed)
+                    size = measure(proposed)
+                if (allowance is not None and size is not None and size > allowance
+                        and compact_source_free_navigation_for_fit(proposed)):
                     size = measure(proposed)
                 if allowance is not None and size is not None and size > allowance:
                     # The cue carries this exact answer and request status.
@@ -6435,6 +7713,30 @@ class WorkingContext:
                     break
 
         try_peer_answer_cues()
+
+        # A complete current report read can satisfy a peer answer without a
+        # second inline preview. Its exact request disposition still carries
+        # the full question. When the same call selects the checked source,
+        # page only duplicate source-read positions to leave useful headroom.
+        if current_peer_report_answer_ids and sources and allowance is not None:
+            complete_peer_route = any(
+                answer["id"] in current_peer_report_answer_ids
+                and (request := request_by_id.get(answer["body"].get("request_id")))
+                is not None
+                and any(
+                    disposition.get("ref") == ref(request)
+                    and ref(answer) in disposition.get("answer_refs", [])
+                    and disposition.get("question") == request["body"].get("question")
+                    and disposition.get("owner") == "you"
+                    and disposition.get("action") == "review_peer_answer"
+                    for disposition in index.get("request_dispositions", [])
+                )
+                for answer in actionable_answers
+            )
+            if complete_peer_route:
+                joint = deepcopy(index)
+                if compact_joint_source_and_peer(joint):
+                    index = joint
 
         # Once this peer has a reply to its own question to assess, an answer
         # it already sent to somebody else's question is history. Its request,
@@ -6813,7 +8115,8 @@ class WorkingContext:
                         # coverage independently establish these equal values.
                         # Keep the basis and extracted-text scope explicit.
                         scope = {key: scope[key] for key in (
-                            "basis", "status", "total_chars",
+                            "basis", "status", "covered_chars", "total_chars",
+                            "first_omitted_cursor",
                         )}
                     compact_sources.append(
                         {
@@ -6833,9 +8136,7 @@ class WorkingContext:
                 index["source_retrieval"] = compact_sources
                 required = measure(index)
             if confirmed_413_headroom:
-                index["record_counts"] = {
-                    key: count for key, count in index["record_counts"].items() if count
-                }
+                drop_zero_counts(index)
                 required = measure(index)
         if (allowance is not None and required is not None
                 and required > allowance - confirmed_413_headroom):
@@ -7255,6 +8556,9 @@ class WorkingContext:
                 index.pop("source_free_reading_navigation")
                 index["source_reading_navigation"] = "source_inventory"
                 required = measure(index)
+        if (allowance is not None and required is not None and required > allowance
+                and compact_source_free_navigation_for_fit(index)):
+            required = measure(index)
         if allowance is not None and required is not None and required > allowance:
             required = compact_reference_index()
         if allowance is not None and required is not None and required > allowance:
@@ -7363,12 +8667,94 @@ class WorkingContext:
                     index.pop("selected_model_id")
                 required = measure(index)
         if allowance is not None and required is not None and required > allowance:
+            # A selected packet already carries each complete checked copy.
+            # The archived read is still reachable through older_records, so
+            # its duplicate retrieval and window cards can yield to source
+            # text while the task and all inherited source refs stay visible.
+            scope = index.get("run_scope")
+            retrieval = index.get("source_retrieval")
+            window = index.get("last_checked_window")
+            older = index.get("older_records")
+            if (control and len(sources) >= 2
+                    and selected_source_inputs is not None
+                    and len(selected_source_inputs) == len(sources)
+                    and isinstance(scope, dict)
+                    and scope.get("inherited_source_refs")
+                    == control["body"].get("source_refs")
+                    and isinstance(retrieval, list)
+                    and len(retrieval) == len(sources)
+                    and all(
+                        item.get("ref") == ref(source)
+                        and item.get("status") == "permitted"
+                        and item.get("selected_input_scope", {}).get("status")
+                        == "complete_extracted_text"
+                        for item, source in zip(retrieval, sources, strict=True)
+                    )
+                    and isinstance(window, dict)
+                    and window.get("read_event_page") == "older_records"
+                    and isinstance(older, dict)
+                    and older.get("tool") == "read_context_page"):
+                index.pop("source_retrieval")
+                index.pop("last_checked_window")
+                required = measure(index)
+        if allowance is not None and required is not None and required > allowance:
             target = index.get("followup_target")
             if not sources and isinstance(target, dict) and target.get("fetch_exact_parent_target"):
                 target.pop("parent_details_page", None)
                 if not target.get("unavailable_source_refs"):
                     target.pop("unavailable_source_refs", None)
                 required = measure(index)
+        if (allowance is not None and required is not None and required > allowance
+                and not sources and isinstance(index.get("source_free_reading_navigation"), list)
+                and isinstance(index.get("older_records"), dict)):
+            # The inventory and older-records route still identify every
+            # retained copy and saved detail. Reclaim duplicated scope and
+            # default task metadata before denying a valid compact turn.
+            if index.get("selected_model_id") == config["body"].get("model_id"):
+                index.pop("selected_model_id")
+            scope = index.get("run_scope")
+            task_view = index.get("task")
+            if isinstance(scope, dict):
+                if scope.get("question_ref") == scope.get("run_ref"):
+                    scope.pop("question_ref", None)
+                if scope.get("additional_inherited_sources") == 0:
+                    scope.pop("additional_inherited_sources", None)
+                if (isinstance(task_view, dict) and scope.get("question")
+                        == task_view.get("objective")
+                        and scope.get("question_truncated") is False):
+                    for key in ("question", "question_chars", "question_in_task_objective",
+                                "question_truncated"):
+                        scope.pop(key, None)
+                if (isinstance(scope.get("scope_preview"), str)
+                        and scope.get("scope_chars") == len(scope["scope_preview"])):
+                    for key in ("scope_chars", "scope_sha256", "scope_truncated"):
+                        scope.pop(key, None)
+            if isinstance(task_view, dict):
+                for key, default in (
+                    ("next_action", "Choose a useful research action from the current evidence"),
+                    ("expected_artifact", "Evidence-linked research contribution"),
+                ):
+                    if task_view.get(key) == default:
+                        task_view.pop(key)
+            required = measure(index)
+        if (allowance is not None and required is not None and required > allowance
+                and isinstance(index.get("recent_saved_passage_navigation"), list)
+                and isinstance(index.get("older_records"), dict)):
+            # Earlier search results remain in the exact older-records page.
+            # Keep the latest inline route and as many prior routes as fit.
+            prior = index["recent_saved_passage_navigation"]
+            deferred = 0
+            while prior and required > allowance:
+                prior.pop()
+                deferred += 1
+                if not prior:
+                    index.pop("recent_saved_passage_navigation")
+                required = measure(index)
+            if deferred:
+                proposed = {**index, "prior_saved_passage_routes_deferred": deferred}
+                if (measured := measure(proposed)) is not None and measured <= allowance:
+                    index = proposed
+                    required = measured
         if allowance is not None and required is not None and required > allowance:
             raise ContextOverflow(
                 f"Required task, configuration and reference index needs {required} input tokens; allowance is {allowance}. Fetch smaller exact detail or repair this turn",
@@ -7621,6 +9007,103 @@ class WorkingContext:
                         included.append(note)
                         preincluded.add(position)
                         break
+        # One fully selected source can also carry its own saved draft across
+        # a rebuild. Earlier fit passes may have paged source_progress and
+        # current_ref, so validate the selected packet and current use instead
+        # of requiring those optional index fields to survive compaction.
+        if (allowance is not None and len(sources) == 1
+                and (selected_source_inputs is None
+                     or len(selected_source_inputs) == 1
+                     and selected_source_inputs[0]["copy_ref"] == ref(sources[0])
+                     and bool(selected_source_inputs[0]["passage_refs"]))
+                and self._source_status(sources[0])["model_input_status"] == "permitted"
+                and isinstance(index.get("older_records"), dict)
+                and index["older_records"].get("tool") == "read_context_page"):
+            retrieval = index.get("source_retrieval")
+            scope = index.get("run_scope")
+            task_view = index.get("task")
+            source_ref = ref(sources[0])
+            if (isinstance(retrieval, list) and len(retrieval) == 1
+                    and retrieval[0].get("ref") == source_ref
+                    and retrieval[0].get("status") == "permitted"
+                    and (retrieval[0].get("selected_and_current_equal") is True
+                         or retrieval[0].get("current_ref") == source_ref)
+                    and retrieval[0].get("selected_input_scope", {}).get("status")
+                    == "complete_extracted_text"
+                    and isinstance(scope, dict)
+                    and scope.get("inherited_source_refs") == [source_ref]
+                    and scope.get("additional_inherited_sources") == 0
+                    and isinstance(scope.get("scope_preview"), str)
+                    and scope.get("scope_chars") == len(scope["scope_preview"])
+                    and scope.get("question_in_task_objective") is True
+                    and scope.get("question_truncated") is False
+                    and isinstance(task_view, dict)
+                    and isinstance(task_view.get("objective"), str)
+                    and scope.get("question_chars") == len(task_view["objective"])):
+                note_positions = [
+                    (position, item)
+                    for position, (label, item) in enumerate(candidates)
+                    if label == "note" and position in remaining_positions
+                    and item["body"].get("status") == "peer_draft_not_accepted_evidence"
+                    and isinstance(item["body"].get("text"), str)
+                    and self.store.get("working_note", item["id"]) == item
+                ]
+                note_positions.sort(
+                    key=lambda pair: (pair[1]["body"].get("updated_at", ""), pair[1]["id"]),
+                    reverse=True,
+                )
+                for position, note in note_positions:
+                    access = self.working_note_text_access(note)
+                    if (access["status"] != "available"
+                            or not access["dependency_lineage_complete"]
+                            or access["source_dependency_refs"] != [source_ref]):
+                        continue
+                    proposed = deepcopy(index)
+                    proposed["working_note_continuation"] = {
+                        "ref": ref(note), "category": note["body"]["category"],
+                        "status": note["body"]["status"],
+                        "authority": "own_draft_not_source_evidence",
+                        "text": note["body"]["text"],
+                        "source_dependency_refs": [source_ref],
+                        "source_status": "permitted",
+                    }
+                    proposed["omitted"] = omission_view(remaining_positions - {position})
+                    if proposed.get("note_refs") == [ref(note)]:
+                        proposed.pop("note_refs")
+                    # The selected source packet carries this checked text;
+                    # its current use and exact note ancestry were rechecked.
+                    proposed.pop("source_retrieval", None)
+                    proposed.pop("record_counts", None)
+                    if proposed.get("selected_model_id") == config["body"].get("model_id"):
+                        proposed.pop("selected_model_id")
+                    proposed_scope = proposed["run_scope"]
+                    for key in ("additional_inherited_sources", "question_chars",
+                                "question_truncated", "question_in_task_objective",
+                                "scope_chars", "inherited_source_refs", "authority"):
+                        proposed_scope.pop(key, None)
+                    if proposed_scope.get("scope_truncated") is False:
+                        proposed_scope.pop("scope_truncated")
+                    proposed_task = proposed["task"]
+                    if proposed_task.get("next_action") == (
+                        "Choose a useful research action from the current evidence"
+                    ):
+                        proposed_task.pop("next_action")
+                    if proposed_task.get("expected_artifact") == (
+                        "Evidence-linked research contribution"
+                    ):
+                        proposed_task.pop("expected_artifact")
+                    size = measure(proposed)
+                    if size is not None and size > allowance:
+                        # The saved call and inclusion already bind the run;
+                        # keep its explicit scope text in this packet.
+                        proposed_scope.pop("run_ref", None)
+                        size = measure(proposed)
+                    if size is not None and size <= allowance:
+                        index = proposed
+                        remaining_positions.remove(position)
+                        included.append(note)
+                        preincluded.add(position)
+                        break
         # A selected report or working-note window is exact working input.
         # Retain earlier checked reads when they fit, before optional board
         # metadata. Replay rechecks the original scope and current source use.
@@ -7778,7 +9261,7 @@ class WorkingContext:
         # Every pointer remains in the exact omission page. Show a few safe
         # host-checked metadata entries only if the complete context still fits;
         # neither report prose nor source bytes enter as optional candidates.
-        for entry in shared_materials[:MAX_SHARED_MATERIAL_PREVIEWS]:
+        for entry in shared_materials[:selection_limits.shared_material_previews]:
             proposed = {**index, "shared_materials": {
                 "count": len(shared_materials),
                 "entries": [*index.get("shared_materials", {}).get("entries", []),
@@ -7907,9 +9390,7 @@ class WorkingContext:
                     index["message_refs"] = remaining_messages
                 else:
                     index.pop("message_refs")
-            index["record_counts"] = {
-                key: count for key, count in index["record_counts"].items() if count
-            }
+            drop_zero_counts(index)
         if index.get("peer_answer_review_cues"):
             refreshed = []
             for cue in index["peer_answer_review_cues"]:
@@ -7919,15 +9400,20 @@ class WorkingContext:
                     request, answer, mission_id=mission_id, actor_id=actor_id,
                     task_id=task["id"], inclusion_id=inclusion_id,
                     visible_messages=past,
+                    control=control,
                 )
                 if current is None:
                     raise ContextError("Peer answer review cue lost its exact records")
+                if "review_material" not in cue:
+                    current.pop("review_material", None)
+                    if current.get("report_delivery") == "essential_in_current_input":
+                        current.pop("report_delivery")
                 refreshed.append(current)
             proposed = {**index, "peer_answer_review_cues": refreshed}
             index = proposed
 
         # Earlier optional packing can leave less or more room than the first
-        # required-index trial. Give an omitted long user amendment and a
+        # required-index trial. Give any omitted current user amendment and a
         # separate unverified pasted note an exact reader route at this final
         # boundary. The shared reader arguments combine with either exact ref;
         # preview text never receives complete-text inclusion credit.
@@ -7935,8 +9421,8 @@ class WorkingContext:
             item["id"] for position, (label, item) in enumerate(candidates)
             if label == "user_input" and position in remaining_positions
         }
-        direction_to_read = (long_direction if long_direction is not None
-                             and long_direction["id"] in omitted_inputs else None)
+        direction_to_read = (latest_direction if latest_direction is not None
+                             and latest_direction["id"] in omitted_inputs else None)
         paste_to_read = (latest_paste if latest_paste is not None
                          and latest_paste["id"] in omitted_inputs else None)
         if direction_to_read is not None:
@@ -7986,9 +9472,13 @@ class WorkingContext:
                 original_past = list(past)
                 index = proposed
                 size = measure(index)
+                if (allowance is not None and size is not None and size > allowance
+                        and compact_repeated_run_scope_for_direction(index)):
+                    size = measure(index)
                 if allowance is not None and size is not None and size > allowance:
                     size = compact_reference_index()
                 if (allowance is not None and size is not None and size > allowance
+                        and "record_counts" in index
                         and index["record_counts"].get("routine_own_outcomes_compacted")
                         == index["record_counts"].get("shared_updates")):
                     # Only this user-input trial needs the redundant count's
@@ -8035,8 +9525,7 @@ class WorkingContext:
                     "status": "omitted_from_input",
                     "authority": "unverified_peer_data",
                     "availability": (
-                        "This peer message is saved and available to read. "
-                        "Its text is not included in this input."
+                        "Saved peer message available to read. Text omitted from this input."
                     ),
                     "read_request": {
                         "tool": "read_context_record", "inclusion_id": inclusion_id,
@@ -8122,12 +9611,905 @@ class WorkingContext:
             size = measure(proposed)
             if allowance is None or size is not None and size <= allowance:
                 index = proposed
+            if complete_question and "peer_turn" in exposed:
+                card = {**index["incoming_request"], "reply_keep_open": {
+                    "tool": "peer_turn", "report": {
+                        "kind": "reply", "request_id": current_incoming["id"],
+                        "request_version": current_incoming["version"],
+                    },
+                }}
+                if "reply" in card:
+                    card["reply_finishes_task"] = True
+                proposed = {**index, "incoming_request": card}
+                size = measure(proposed)
+                if allowance is None or size is not None and size <= allowance:
+                    index = proposed
         if index.get("omitted") is None and not candidates and not shared_materials:
             # The saved inclusion can still page routine history. An empty
             # actionable page with no record-reader target is not a useful cue.
             index.pop("older_records", None)
+        page_result = (self.store.get(**latest_page_receipt["result_ref"])
+                       if latest_page_receipt is not None else None)
+        if (page_result is not None
+                and not any(message.get("role") == "tool"
+                            and message.get("tool_call_id")
+                            == page_result["body"].get("tool_call_id")
+                            for message in past)):
+            # The returned page is no longer in conversation history. Keep
+            # its old inclusion coordinate and exact record reader ahead of
+            # repeated index metadata; a fresh older_records ID starts a new
+            # index and cannot continue that earlier page.
+            exposed = set(call["body"].get("exposed_tools", []))
+            permitted = set(call["body"].get("permitted_tools", []))
+            records = latest_page_receipt["returned_records"]
+            read_requestable = ("read_context_record" in exposed
+                                or "read_context_record" in permitted
+                                and "request_capability" in exposed)
+            page_requestable = ("read_context_page" in exposed
+                                or "read_context_page" in permitted
+                                and "request_capability" in exposed)
+            if (any("read_request" in item for item in records) and not read_requestable
+                    or latest_page_receipt["next_cursor"] is not None
+                    and not page_requestable):
+                raise ContextOverflow("Saved context page has no current scoped reader")
+
+            compact_cue = dict(latest_page_receipt)
+            request_item = next((item for item in records
+                                 if item["type"] == "request"
+                                 and current_incoming is not None
+                                 and item["ref"] == ref(current_incoming)), None)
+            message_item = next((item for item in records
+                                 if item["type"] == "message"
+                                 and "read_request" in item), None)
+            if (request_item is not None and message_item is not None
+                    and index.get("incoming_request", {}).get("question_delivery")
+                    == "full_saved_text"):
+                compact_cue = {key: compact_cue[key] for key in (
+                    "result_ref", "inclusion_id", "cursor", "next_cursor", "total",
+                )}
+                compact_cue["read_message"] = message_item["read_request"]
+            if ("read_context_record" not in exposed
+                    and ("read_message" in compact_cue
+                         or any("read_request" in item for item in records))):
+                compact_cue["reader_setup"] = (
+                    "request_capability(tool_id=read_context_record) first"
+                )
+
+            def compact_page_duplicate_source(view: dict) -> None:
+                scope = view.get("run_scope")
+                delivery = view.get("source_read_delivery")
+                if not isinstance(scope, dict):
+                    return
+                if not isinstance(delivery, dict):
+                    navigation = view.get("source_free_reading_navigation")
+                    if (scope.get("authority") == "saved_user_scope_not_source_instruction"
+                            and scope.get("question_in_task_objective") is True
+                            and scope.get("question_truncated") is False
+                            and isinstance(scope.get("scope_preview"), str)
+                            and scope.get("scope_chars") == len(scope["scope_preview"])
+                            and scope.get("additional_inherited_sources") == 0
+                            and isinstance(navigation, list) and navigation
+                            and all(isinstance(item, dict) for item in navigation)
+                            and scope.get("inherited_source_refs") == [
+                                item.get("copy_ref") for item in navigation
+                            ]
+                            and "read_source_window" in permitted
+                            and ("read_source_window" in exposed
+                                 or "request_capability" in exposed)
+                            and all(
+                                isinstance(item, dict)
+                                and item.get("source_text_in_this_call") is False
+                                and isinstance(item.get("copy_ref"), dict)
+                                and set(item["copy_ref"]) == {"kind", "id", "version"}
+                                and (copy := self.store.get(**item["copy_ref"])) is not None
+                                and self._source_status(copy)["model_input_status"]
+                                    == "permitted"
+                                and isinstance(item.get("fetch_first_uncovered"), dict)
+                                and item["fetch_first_uncovered"].get("tool")
+                                    == "read_source_window"
+                                and item["fetch_first_uncovered"].get("source_id")
+                                    == item["copy_ref"].get("id")
+                                and item["fetch_first_uncovered"].get("source_version")
+                                    == item["copy_ref"].get("version")
+                                for item in navigation
+                            )):
+                        view["run_scope"] = {
+                            key: scope[key]
+                            for key in ("authority", "run_ref", "scope_preview")
+                        }
+                    return
+                copy_ref = delivery.get("copy_ref")
+                copy = (self.store.get(**copy_ref)
+                        if isinstance(copy_ref, dict)
+                        and set(copy_ref) == {"kind", "id", "version"}
+                        and copy_ref.get("kind") == "source_copy" else None)
+                if (copy is None or self._source_status(copy)["model_input_status"]
+                        != "permitted"
+                        or "read_source_window" not in permitted
+                        or not ("read_source_window" in exposed
+                                or "request_capability" in exposed)
+                        or delivery.get("status") not in {
+                            "saved_text_omitted_for_input_fit",
+                            "saved_text_not_selected_for_current_input",
+                        }
+                        or delivery.get("source_text_in_this_call") is not False
+                        or delivery.get("saved_read_succeeded") is not True
+                        or delivery.get("latest_window_next_cursor") is not None
+                        or delivery.get("first_uncovered_cursor") is not None
+                        or not isinstance(delivery.get("window_ref"), dict)
+                        or not set(delivery) <= {
+                            "copy_ref", "coverage_basis", "first_uncovered_cursor",
+                            "latest_window_next_cursor", "next_action",
+                            "past_model_delivery", "requested_window", "result_ref",
+                            "returned_chars", "saved_read_succeeded",
+                            "source_text_in_this_call", "status", "window_ref",
+                        }):
+                    return
+                view["source_read_delivery"] = {
+                    key: delivery[key] for key in (
+                        "copy_ref", "status", "source_text_in_this_call",
+                    )
+                }
+                view["source_read_delivery"]["model_input_status"] = "permitted"
+                view["source_read_delivery"]["next_action"] = (
+                    "Use source inventory or read_source_window for exact text."
+                )
+
+            for cue, compact in ((latest_page_receipt, False), (compact_cue, True)):
+                proposed = deepcopy(index)
+                proposed["recent_context_page"] = cue
+                size = measure(proposed)
+                if (compact and allowance is not None and size is not None
+                        and size > max(1, allowance - 64)):
+                    drop_zero_counts(proposed)
+                    proposed.pop("selected_model_id", None)
+                    if proposed.get("details") == []:
+                        proposed.pop("details")
+                    if proposed.get("request_dispositions") == []:
+                        proposed.pop("request_dispositions")
+                    incoming = proposed.get("incoming_request")
+                    if (request_item is not None and isinstance(incoming, dict)
+                            and incoming.get("question_delivery") == "full_saved_text"
+                            and incoming.get("saved_question_has_no_hidden_suffix") is True
+                            and incoming.get("recipient_id") == actor_id):
+                        incoming.pop("saved_question_has_no_hidden_suffix")
+                        incoming.pop("recipient_id")
+                    compact_page_duplicate_source(proposed)
+                    size = measure(proposed)
+                    if size is not None and size > allowance:
+                        # The exact older-records page and recent result card
+                        # retain the history route; counts are optional here.
+                        proposed.pop("record_counts", None)
+                        size = measure(proposed)
+                    if size is not None and size > allowance:
+                        # After a reader attachment, optional history can
+                        # crowd out the very page it was requested to read.
+                        # The checked page keeps its original inclusion and
+                        # next cursor; retain the active task, full current
+                        # request, authenticated input, and source route.
+                        essential = {key: proposed[key] for key in (
+                            "schema", "authority", "task_ref", "task", "run_scope",
+                            "older_records",
+                            "incoming_request", "current_user_direction",
+                            "current_user_inputs", "peer_answer_previews",
+                            "peer_answer_review_cues", "shared_materials",
+                            "source_read_delivery",
+                            "source_retrieval", "source_free_reading_navigation",
+                            "recent_context_page",
+                        ) if key in proposed}
+                        if ("task" in essential and "run_scope" in essential
+                                and ("source_read_delivery" in essential
+                                     or "source_retrieval" in essential
+                                     or "source_free_reading_navigation" in essential)):
+                            proposed = essential
+                            size = measure(proposed)
+                            if (size is not None and size > allowance
+                                    and compact_source_free_navigation_for_fit(proposed)):
+                                size = measure(proposed)
+                                if size is not None and size > allowance:
+                                    # The exact, currently permitted inventory is
+                                    # already in this request. Keep its route once
+                                    # rather than dropping older-record navigation.
+                                    proposed.pop("source_free_reading_navigation")
+                                    proposed["source_reading_navigation"] = "source_inventory"
+                                    size = measure(proposed)
+                if allowance is None or size is not None and size <= allowance:
+                    index = proposed
+                    break
+            else:
+                raise ContextOverflow("Saved context page route cannot fit this model request")
+        # A short accepted parent report can be more useful than its initial
+        # preview in a follow-up. Recheck exact ancestry and current source use
+        # after compaction, then spend only measured spare room. The scoped
+        # reader remains available when the complete text cannot fit.
+        target_view = index.get("followup_target")
+        if (allowance is not None and followup_target_ref is not None
+                and isinstance(target_view, dict)
+                and target_view.get("target_ref") == followup_target_ref
+                and target_view.get("target_text_status") == "available"):
+            parent_report = self.store.get(**followup_target_ref)
+            followup_run = self.store.get(**run_ref) if run_ref else None
+            parent_snapshot = (self.store.get(
+                "research_snapshot", followup_run["body"].get("parent_snapshot_id"), 1,
+            ) if followup_run else None)
+            if (parent_report is not None and parent_report["kind"] == "report"
+                    and followup_run is not None and parent_snapshot is not None
+                    and followup_run["body"].get("target_ref") == followup_target_ref
+                    and followup_target_ref in parent_snapshot["body"].get(
+                        "inspection", {}
+                    ).get("acceptedOutputReferences", [])):
+                access = self._target_text_access(
+                    parent_report, parent_snapshot, (ref(source) for source in sources),
+                )
+                body = parent_report["body"].get("body")
+                if (access["status"] == "available"
+                        and access["dependency_lineage_complete"]
+                        and not access["unavailable_source_refs"]
+                        and isinstance(body, str)
+                        and len(body) <= MAX_INLINE_PARENT_REPORT_CHARS):
+                    body_field = '"body":' + canonical(body)
+                    in_current_reader = False
+                    for message in past:
+                        if message.get("role") != "tool" or message.get("name") != "read_context_record":
+                            continue
+                        try:
+                            window = json.loads(message.get("content", ""))
+                        except (TypeError, ValueError):
+                            continue
+                        if (isinstance(window, dict)
+                                and window.get("ref") == followup_target_ref
+                                and window.get("report_text_status") == "available"
+                                and window.get("offset") == 0
+                                and isinstance(window.get("text"), str)
+                                and body_field in window["text"]):
+                            in_current_reader = True
+                            break
+                    if not in_current_reader:
+                        proposed = deepcopy(index)
+                        target = proposed["followup_target"]
+                        target.pop("target_body_preview", None)
+                        target.pop("preview_truncated_for_budget", None)
+                        target.pop("status", None)
+                        target["target_body_text"] = body
+                        target["target_body_delivery"] = "complete_saved_body"
+                        target["source_dependency_refs"] = access["source_dependency_refs"]
+                        target["additional_source_dependencies"] = 0
+                        size = measure(proposed)
+                        if size is not None and size > allowance:
+                            # The exact report, source lineage, parent-scope
+                            # reader and current task take priority over
+                            # duplicate counts and optional display metadata.
+                            proposed.pop("record_counts", None)
+                            proposed.pop("selected_model_id", None)
+                            if proposed.get("details") == []:
+                                proposed.pop("details")
+                            for key in (
+                                "target_title", "target_citation_count",
+                                "target_body_chars", "target_body_sha256",
+                                "parent_snapshot_ref", "parent_scope_omitted_for_budget",
+                            ):
+                                target.pop(key, None)
+                            scope = proposed.get("run_scope")
+                            task_view = proposed.get("task")
+                            if isinstance(scope, dict) and isinstance(task_view, dict):
+                                if (scope.get("question_in_task_objective") is True
+                                        and scope.get("question_truncated") is False
+                                        and scope.get("question_chars") == len(
+                                            task_view.get("objective", "")
+                                        )):
+                                    for key in (
+                                        "question_chars", "question_in_task_objective",
+                                        "question_truncated",
+                                    ):
+                                        scope.pop(key, None)
+                                if scope.get("additional_inherited_sources") == 0:
+                                    scope.pop("additional_inherited_sources", None)
+                                if task_view.get("next_action") == (
+                                    "Choose a useful research action from the current evidence"
+                                ):
+                                    task_view.pop("next_action")
+                                if task_view.get("expected_artifact") == (
+                                    "Evidence-linked research contribution"
+                                ):
+                                    task_view.pop("expected_artifact")
+                            size = measure(proposed)
+                        if size is not None and size <= allowance:
+                            index = proposed
+        if latest_direction is not None and latest_direction["id"] in omitted_inputs:
+            current_inputs = index.get("current_user_inputs")
+            if (not isinstance(current_inputs, dict)
+                    or current_inputs.get("direction", {}).get("ref") != ref(latest_direction)
+                    or not isinstance(current_inputs.get("reader"), dict)
+                    or current_inputs["reader"].get("tool") != "read_context_record"
+                    or current_inputs["reader"].get("inclusion_id") != inclusion_id):
+                raise ContextOverflow(
+                    "Current authenticated direction has no exact text or scoped reader "
+                    "in this model request"
+                )
+        if (allowance is not None and index.get("source_free_reading_navigation")
+                and index.get("selected_model_id") == config["body"].get("model_id")):
+            # The exact model remains pinned in this call's configuration and
+            # serialized request. Source-free recovery needs that small amount
+            # of room for its source inventory and current peer routes.
+            index.pop("selected_model_id")
+            scope = index.get("run_scope")
+            if isinstance(scope, dict) and scope.get("additional_inherited_sources") == 0:
+                scope.pop("additional_inherited_sources")
+            task_view = index.get("task")
+            if (isinstance(task_view, dict)
+                    and task_view.get("expected_artifact")
+                    == "Evidence-linked research contribution"):
+                task_view.pop("expected_artifact")
+        if (control is not None and archived_turns and not current_turns
+                and "current_tool_feedback" not in index):
+            feedback = self._recent_stale_proposal_feedback(
+                archived_turns[-1], control, mission_id=mission_id,
+                actor_id=actor_id, task_id=task["id"],
+            ) or self._recent_attached_selection_feedback(
+                archived_turns[-1], call, mission_id=mission_id,
+                actor_id=actor_id, task_id=task["id"],
+            )
+            if feedback is not None:
+                proposed = deepcopy(index)
+                proposed["current_tool_feedback"] = feedback
+                size = measure(proposed)
+                if (allowance is not None and size is not None and size > allowance
+                        and proposed.get("source_free_reading_navigation")
+                        and isinstance(proposed.get("older_records"), dict)):
+                    # Saved counts and default task hints are still pageable;
+                    # retain the current correction and source-reader route.
+                    proposed.pop("record_counts", None)
+                    if proposed.get("details") == []:
+                        proposed.pop("details")
+                    task_view = proposed.get("task")
+                    if isinstance(task_view, dict):
+                        for key, default in (
+                            ("next_action", "Choose a useful research action from the current evidence"),
+                            ("expected_artifact", "Evidence-linked research contribution"),
+                        ):
+                            if task_view.get(key) == default:
+                                task_view.pop(key)
+                    scope = proposed.get("run_scope")
+                    if (isinstance(scope, dict) and isinstance(task_view, dict)
+                            and scope.get("question_in_task_objective") is True
+                            and scope.get("question_truncated") is False
+                            and scope.get("question") == task_view.get("objective")):
+                        scope.pop("question")
+                    size = measure(proposed)
+                if allowance is None or size is not None and size <= allowance:
+                    index = proposed
+                elif (index.get("task", {}).get("next_action") in {
+                    None, "Choose a useful research action from the current evidence",
+                }
+                      and (feedback.get("status") == "already_attached"
+                           or index.get("source_free_reading_navigation")
+                           and isinstance(index.get("older_records"), dict))):
+                    # The full card can crowd a source-heavy packet. Replace
+                    # only a generic task hint; never overwrite a peer's or
+                    # user's substantive next action.
+                    compact = deepcopy(index)
+                    if feedback.get("code") == "stale_proposal_version":
+                        pointer = feedback["current_proposal_ref"]
+                        compact["task"]["next_action"] = (
+                            f"Stale {feedback['tool']}: current "
+                            f"{pointer['id']} v{pointer['version']}. "
+                            f"Use board_read or fresh {feedback['tool']}."
+                        )
+                    else:
+                        compact["task"]["next_action"] = feedback["next_action"]
+                    if compact.get("source_free_reading_navigation"):
+                        compact.pop("record_counts", None)
+                        if compact.get("details") == []:
+                            compact.pop("details")
+                        scope = compact.get("run_scope")
+                        inherited = (scope.get("inherited_source_refs")
+                                     if isinstance(scope, dict) else None)
+                        if isinstance(inherited, list):
+                            for message in past:
+                                if message.get("role") != "user":
+                                    continue
+                                try:
+                                    notice = json.loads(message.get("content", ""))
+                                except (TypeError, ValueError):
+                                    continue
+                                if not isinstance(notice, dict):
+                                    continue
+                                notice_inventory = notice.get("inventory")
+                                inventory_ref = (notice_inventory.get("inventory_ref")
+                                                 if isinstance(notice_inventory, dict) else None)
+                                inventory = (self.store.get(**inventory_ref)
+                                             if isinstance(inventory_ref, dict)
+                                             and set(inventory_ref) == {"kind", "id", "version"}
+                                             and inventory_ref.get("kind")
+                                             == "mission_source_inventory"
+                                             and isinstance(inventory_ref.get("id"), str)
+                                             and isinstance(inventory_ref.get("version"), int)
+                                             else None)
+                                if (notice.get("authority")
+                                        == "saved_host_source_index_not_source_instruction"
+                                        and notice.get("source_context_mode")
+                                        == "source_free_recovery"
+                                        and inventory is not None
+                                        and inventory["body"].get("control_ref") == ref(control)
+                                        and inventory["body"].get("source_refs") == inherited
+                                        and inherited == control["body"].get("source_refs")):
+                                    scope.pop("inherited_source_refs")
+                                    break
+                    size = measure(compact)
+                    if size is not None and size <= allowance:
+                        index = compact
+        if control is not None:
+            # A source-heavy packet can fit the source while paging the full
+            # peer cue. Keep the one missing report read prominent and scoped
+            # to this requester; an answer ID alone is not review material.
+            visible_answers = {
+                card["answer_ref"]["id"] for key in (
+                    "peer_answer_previews", "peer_answer_review_cues",
+                ) for card in index.get(key, [])
+            }
+            for answer in actionable_answers:
+                if answer["id"] in visible_answers:
+                    continue
+                request = request_by_id.get(answer["body"].get("request_id"))
+                if request is None:
+                    continue
+                cue = self._peer_answer_review_cue(
+                    request, answer, mission_id=mission_id, actor_id=actor_id,
+                    task_id=task["id"], inclusion_id=inclusion_id,
+                    visible_messages=past, control=control,
+                )
+                if (cue is None
+                        or cue.get("report_delivery") == "complete_in_input"
+                        or (cue.get("report_delivery") == "essential_in_current_input"
+                            and "review_material" not in cue)
+                        or not isinstance(cue.get("read_request"), dict)):
+                    continue
+                proposed = deepcopy(index)
+                partial_answer = answer["body"].get("partial") is True
+                proposed["peer_report_next_read"] = {
+                    "answer_ref": cue["answer_ref"],
+                    "request_ref": cue["request_ref"],
+                    "peer_answer_status": (
+                        "saved_partial_available" if partial_answer
+                        else "saved_available"
+                    ),
+                    "review_status": "pending",
+                    "next_action": (
+                        "Read this saved partial report with read_request; then decide if more peer input is needed."
+                        if partial_answer else
+                        "Use read_request before review_peer_answer; do not wait for this saved answer."
+                    ),
+                    "read_request": cue["read_request"],
+                    **{key: cue[key] for key in ("question", "question_chars",
+                                                   "question_status", "read_full_question")
+                       if key in cue},
+                }
+                task_view = proposed.get("task")
+                if isinstance(task_view, dict):
+                    if task_view.get("next_action") == (
+                        "Choose a useful research action from the current evidence"
+                    ):
+                        task_view["next_action"] = (
+                            "Partial answer saved; read peer_report_next_read before next work."
+                            if partial_answer else
+                            "Answer saved; read peer_report_next_read before review."
+                        )
+                    if task_view.get("expected_artifact") == (
+                        "Evidence-linked research contribution"
+                    ):
+                        task_view.pop("expected_artifact")
+                if proposed.get("selected_model_id") == config["body"].get("model_id"):
+                    proposed.pop("selected_model_id")
+                size = measure(proposed)
+                if allowance is not None and size is not None and size > allowance:
+                    # The compact route replaces only this answer's duplicate
+                    # disposition; other peer work and source routes remain.
+                    dispositions = proposed.get("request_dispositions")
+                    if isinstance(dispositions, list):
+                        remaining = [item for item in dispositions
+                                     if not (
+                                         item.get("ref") == cue["request_ref"]
+                                         and item.get("answer_refs") == [cue["answer_ref"]]
+                                         and item.get("accepted_answer_ref") is None
+                                         and item.get("replacement_request_ref") is None
+                                     )]
+                        if remaining:
+                            proposed["request_dispositions"] = remaining
+                        else:
+                            proposed.pop("request_dispositions", None)
+                    size = measure(proposed)
+                if allowance is not None and size is not None and size > allowance:
+                    answer_refs = proposed.get("request_answer_refs")
+                    if isinstance(answer_refs, list):
+                        remaining = [pointer for pointer in answer_refs
+                                     if pointer != cue["answer_ref"]]
+                        if remaining:
+                            proposed["request_answer_refs"] = remaining
+                        else:
+                            proposed.pop("request_answer_refs", None)
+                    message_ref = request["body"].get("message_ref")
+                    outgoing = proposed.get("outgoing_request_message_refs")
+                    if isinstance(message_ref, dict) and isinstance(outgoing, list):
+                        remaining = [pointer for pointer in outgoing
+                                     if not (
+                                         pointer.get("kind") == message_ref.get("kind")
+                                         and pointer.get("id") == message_ref.get("id")
+                                     )]
+                        if remaining:
+                            proposed["outgoing_request_message_refs"] = remaining
+                        else:
+                            proposed.pop("outgoing_request_message_refs", None)
+                    size = measure(proposed)
+                if allowance is not None and size is not None and size > allowance:
+                    # Counts remain available through older_records; the peer
+                    # question and current report reader are needed now.
+                    proposed.pop("record_counts", None)
+                    size = measure(proposed)
+                if allowance is None or size is not None and size <= allowance:
+                    index = proposed
+                    break
+            # This is a view of saved peer work, not a second status record.
+            # Delivery comes only from this prepared packet. Earlier captured
+            # pages may set a reader cursor, but cannot make a stateless model
+            # request count as having the report in hand.
+            delivery = {}
+            for card in index.get("peer_answer_previews", []):
+                delivery[card["answer_ref"]["id"]] = {
+                    "visibility": "complete_in_input",
+                }
+            for cue in index.get("peer_answer_review_cues", []):
+                answer_ref = cue["answer_ref"]
+                answer = self.store.get(**answer_ref)
+                report_ref = answer["body"].get("artifact_ref") if answer else None
+                seen = (_peer_report_delivery(past, report_ref)[0]
+                        if isinstance(report_ref, dict) else "unread_in_input")
+                visibility = (
+                    "complete_in_input"
+                    if cue.get("report_delivery") in {
+                        "complete_in_input", "essential_in_current_input",
+                    } or seen == "complete_in_input"
+                    else "partial_in_input" if seen == "partial_in_input"
+                    else "unread_in_input"
+                )
+                observed = {"visibility": visibility}
+                if visibility != "complete_in_input" and isinstance(
+                    cue.get("read_request"), dict
+                ):
+                    observed["read_request"] = cue["read_request"]
+                delivery[answer_ref["id"]] = observed
+            projected = PeerMailbox(self.store).task_work_status(
+                control, answer_delivery=delivery,
+            )
+            if projected["requests"]:
+                compact = {"scope_required": projected["scope_required"], "requests": []}
+                for request in projected["requests"]:
+                    item = {"request_ref": request["request_ref"],
+                            "state": request["work_state"]}
+                    if request["answers"]:
+                        latest = request["answers"][-1]
+                        item["answer_id"] = latest["answer_ref"]["id"]
+                    for key in ("next_action", "wake_on", "next_wake_at"):
+                        if key in request:
+                            item[key] = request[key]
+                    compact["requests"].append(item)
+                proposed = {**index, "peer_work_status": compact}
+                size = measure(proposed)
+                if allowance is None or size is not None and size <= allowance:
+                    index = proposed
+        # Reviewed lessons are advisory cross-run context. Their store can
+        # grow; only the measured request decides how many short rows fit.
+        # A reader remains available for every other current reviewed head.
+        if (allowance is not None
+                and "read_system_memory" in call["body"].get("permitted_tools", [])
+                and ("request_capability" in call["body"].get("exposed_tools", [])
+                     or "read_system_memory" in call["body"].get("exposed_tools", []))):
+            memory = SystemMemory(self.system_memory_store)
+            try:
+                lessons = list(memory.index_rows())
+            except SystemMemoryError:
+                lessons = []  # Advisory memory cannot block current research.
+            if lessons:
+                task_terms = set(re.findall(
+                    r"[a-z][a-z0-9]{3,}",
+                    (current_task["body"].get("objective") or "").lower().replace("_", " "),
+                ))
+
+                def lesson_score(item: dict) -> int:
+                    words = set(re.findall(
+                        r"[a-z][a-z0-9]{3,}",
+                        " ".join((item["trigger"], item["correction"],
+                                  *item["tags"])).lower().replace("_", " "),
+                    ))
+                    return len(task_terms & words)
+
+                # Relevance leads; among equally matching lessons, prefer the
+                # latest reviewed correction rather than an arbitrary ID.
+                lessons.sort(key=lambda item: item["lesson_id"])
+                lessons.sort(
+                    key=lambda item: str((memory.store.get(**item["ref"]) or {})
+                                         .get("body", {}).get("review", {})
+                                         .get("reviewed_at") or ""),
+                    reverse=True,
+                )
+                lessons.sort(key=lesson_score, reverse=True)
+                memory_card = {
+                    "authority": "reviewed_prior_run_advisory_not_source_evidence",
+                    "store_id": memory.store_id,
+                    "reviewed_total": len(lessons),
+                    "shown": [],
+                    "other_lesson_count": len(lessons),
+                    "list_request": {"tool": "read_system_memory", "limit": 20,
+                                     "after_id": ""},
+                    "reader_setup": (
+                        None if "read_system_memory" in call["body"].get(
+                            "exposed_tools", []) else
+                        {"tool": "request_capability", "tool_id": "read_system_memory"}
+                    ),
+                    "interpretation": (
+                        "Apply only when a lesson matches this task. Current instructions, "
+                        "permissions and inspected evidence govern; old source access is not granted."
+                    ),
+                }
+                candidate = {**index, "system_memory": memory_card}
+                original_size = measure(index)
+                maximum_added = min(
+                    400 if config["body"].get("provider") == "groq" else 2500,
+                    max(0, allowance // 10),
+                )
+                if (original_size is not None and measure(candidate) is not None
+                        and measure(candidate) - original_size <= maximum_added
+                        and measure(candidate) <= allowance):
+                    index = candidate
+                    for lesson in lessons:
+                        full = {key: lesson[key] for key in (
+                            "ref", "trigger", "correction", "category", "tags",
+                        )}
+                        compact = {"ref": lesson["ref"], "trigger": lesson["trigger"],
+                                   "detail": "read_exact_lesson_for_correction"}
+                        for row in (full, compact):
+                            proposed = deepcopy(index)
+                            proposed["system_memory"]["shown"].append(row)
+                            size = measure(proposed)
+                            if (size is not None and size <= allowance
+                                    and size - original_size <= maximum_added):
+                                index = proposed
+                                index["system_memory"]["other_lesson_count"] = (
+                                    len(lessons) - len(index["system_memory"]["shown"])
+                                )
+                                break
+                elif "record_counts" in index:
+                    proposed = {key: value for key, value in candidate.items()
+                                if key != "record_counts"}
+                    size = measure(proposed)
+                    if (size is not None and size <= allowance
+                            and original_size is not None
+                            and size - original_size <= maximum_added):
+                        index = proposed
+        # Exact checked windows stay saved after older text leaves a request.
+        # Offer a model-authored continuation summary near the OpenRouter input
+        # bound, or when retained checked text is no longer in this packet.
+        if (config["body"].get("provider") == "openrouter"
+                and control is not None and allowance is not None
+                and "compact_conversation" in call["body"].get("permitted_tools", [])
+                and ("compact_conversation" in call["body"].get("exposed_tools", [])
+                     or "request_capability" in call["body"].get("exposed_tools", []))):
+            selected_copies = {canonical(ref(item)) for item in sources}
+            checked_windows = {
+                canonical(pointer): window
+                for pointer in control["body"].get("read_window_refs", [])
+                if (window := self.store.get(**pointer)) is not None
+                and canonical(window["body"].get("copy_ref")) in selected_copies
+            }
+            if len(checked_windows) >= 2:
+                size = measure(index)
+                # The caller already subtracted fixed instructions, schemas
+                # and selected source bytes from this context allowance.
+                near_limit = (size is not None
+                              and allowance - size <= max(512, allowance // 10))
+                if (size is not None and type(complete_input_target_tokens) is int
+                        and type(fixed_input_estimate_tokens) is int):
+                    # Source-rich previews can pass the whole target as the
+                    # context allowance. Include selected source bytes in the
+                    # decision instead of mistaking that allowance for spare
+                    # complete-request capacity.
+                    near_limit = near_limit or (
+                        complete_input_target_tokens
+                        - fixed_input_estimate_tokens - size
+                        <= max(512, complete_input_target_tokens // 10)
+                    )
+                selected_passages = {
+                    canonical(pointer)
+                    for selection in (selected_source_inputs or ())
+                    for pointer in selection["passage_refs"]
+                }
+                older_text_outside_input = (
+                    selected_source_inputs is not None and any(
+                        canonical(pointer) not in selected_passages
+                        for window in checked_windows.values()
+                        for pointer in window["body"].get("passage_refs", [])
+                    )
+                )
+                if near_limit or older_text_outside_input:
+                    cue = {
+                        "status": "optional_model_authored_reading_summary",
+                        "saved_checked_window_count": len(checked_windows),
+                        "trigger": ("near_complete_input_limit" if near_limit
+                                    else "older_source_text_outside_current_input"),
+                        "summary_tool": "compact_conversation",
+                        "summary_setup": (
+                            None if "compact_conversation" in call["body"].get(
+                                "exposed_tools", []) else
+                            {"tool": "request_capability", "tool_id": "compact_conversation"}
+                        ),
+                        "guidance": (
+                            "If a synthesis of checked windows will help later work, "
+                            "summarize only passages you actually inspected with exact "
+                            "source IDs, versions, ranges, qualifications and unresolved "
+                            "questions. Read an older window before summarizing it if its "
+                            "text is absent here. The summary is not source evidence; "
+                            "original windows remain available for back-reading."
+                        ),
+                    }
+                    compact_cue = {
+                        "tool": "compact_conversation",
+                        "setup": ("request_capability" if cue["summary_setup"] else "attached"),
+                        "trigger": cue["trigger"],
+                        "guidance": (
+                            "Summarize checked source IDs, versions, ranges, limits and "
+                            "open questions. Backread absent windows. Summary is not evidence."
+                        ),
+                    }
+                    for chosen_cue in (cue, compact_cue):
+                        proposed = {**index, "rolling_context": chosen_cue}
+                        for redundant in ((), ("record_counts",),
+                                          ("record_counts", "selected_model_id", "details")):
+                            candidate = {key: value for key, value in proposed.items()
+                                         if key not in redundant}
+                            candidate_size = measure(candidate)
+                            if candidate_size is not None and candidate_size <= allowance:
+                                index = candidate
+                                break
+                        if "rolling_context" in index:
+                            break
+        if allowance is not None and requests:
+            request_by_id = {item["id"]: item["body"] for item in requests}
+            work = index.get("peer_work_status", {})
+            request_groups = (
+                ("request_dispositions", index.get("request_dispositions", []), "ref"),
+                ("peer_work_status", work.get("requests", []), "request_ref"),
+            )
+            for key, cards, pointer_key in request_groups:
+                if not cards:
+                    continue
+                directed = []
+                for card in cards:
+                    request = request_by_id.get(card[pointer_key]["id"])
+                    if request is None:
+                        directed.append(card)
+                        continue
+                    sender, recipient = request["requester_id"], request["recipient_id"]
+                    directed.append({**card,
+                                     "direction": "outgoing" if sender == actor_id else "incoming",
+                                     "sender_id": sender, "recipient_id": recipient})
+                value = {**work, "requests": directed} if key == "peer_work_status" else directed
+                proposed = {**index, key: value}
+                size = measure(proposed)
+                if size is not None and size <= allowance:
+                    index = proposed
+            incoming = index.get("incoming_request")
+            if incoming and current_incoming is not None:
+                card = {**incoming, "direction": "incoming", "recipient_id": actor_id}
+                proposed = {**index, "incoming_request": card}
+                size = measure(proposed)
+                if size is not None and size <= allowance:
+                    index = proposed
+            if index.get("peer_answer_previews") or index.get("peer_answer_review_cues"):
+                proposed = {**index, "peer_review_guidance": (
+                    "Check what the actual reply answers against your question and the source. "
+                    "In your review, name the supported point and any missing or overstated claim. "
+                    "Use partly_answered when a requested point remains unresolved."
+                )}
+                size = measure(proposed)
+                if size is not None and size <= allowance:
+                    index = proposed
+        permitted_manifest = call["body"].get("permitted_tools", {})
+        decline_tool = (permitted_manifest.get("decline_peer_request", {})
+                        if isinstance(permitted_manifest, dict) else {})
+        if (decline_tool.get("version") == "2" and current_incoming is not None
+                and "incoming_request" in index):
+            earlier = [
+                item for item in requests if can_cover_peer_request(item, current_incoming)
+            ][:2]
+            if earlier:
+                earlier_requests = [{
+                    "ref": ref(item), "status": item["body"]["status"],
+                    "question_excerpt": item["body"]["question"][:500],
+                    "question_truncated": len(item["body"]["question"]) > 500,
+                } for item in earlier]
+                incoming = {
+                    **index["incoming_request"], "earlier_requests": earlier_requests,
+                    "repeat_guidance": (
+                        "If an earlier request covers the same work, use decline_peer_request "
+                        "with its ref. Answer normally when the request warrants a fresh check."
+                    ),
+                }
+                proposed = {**index, "incoming_request": incoming}
+                size = measure(proposed)
+                if allowance is None or size is not None and size <= allowance:
+                    index = proposed
+                    included.extend(earlier)
+        for repeat in requests:
+            linked = self._linked_peer_request(
+                repeat, actor_id=actor_id, task_id=task["id"], mission_id=mission_id,
+                inclusion_id=inclusion_id,
+            )
+            if linked is not None:
+                card, records = linked
+                proposed = {**index, "linked_peer_request": card}
+                size = measure(proposed)
+                if allowance is None or size is not None and size <= allowance:
+                    index = proposed
+                    included.extend(records)
+                break
+        if control is not None:
+            scope = index.get("run_scope", {})
+            goal_visible = not scope.get("question_truncated") and (
+                scope.get("question") or scope.get("question_in_task_objective")
+            )
+            draft_ref = control["body"].get("provisional_direct_report_ref")
+            draft = self.store.get(**draft_ref) if isinstance(draft_ref, dict) else None
+            draft_saved = (draft is not None and draft["kind"] == "report"
+                           and draft["body"].get("mission_id") == mission_id
+                           and draft["body"].get("run_id") == control["body"]["run_id"])
+            checkpoint = None
+            if goal_visible and revised_reviews:
+                revision = next(iter(revised_reviews.values()))
+                checkpoint = {
+                    "status": "revised_reply_awaiting_review", **revision,
+                    **({"draft_saved": True} if draft_saved else {}),
+                    "next_action": (
+                        "Review the revised reply against the run goal. Use it to revise the saved draft "
+                        "or explain any source-backed disagreement before finalizing."
+                        if draft_saved else
+                        "Review the revised reply against the run goal. Carry forward supported points "
+                        "and explain any material disagreement."
+                    ),
+                }
+            elif goal_visible and draft_saved and not incoming_open:
+                own_requests = [request["body"] for request in requests
+                                if request["body"].get("requester_id") == actor_id]
+                if own_requests and all(request.get("status") == "answered"
+                                        and request.get("accepted_answer_ref")
+                                        for request in own_requests):
+                    checkpoint = {
+                        "status": "peer_reviews_resolved", "draft_saved": True,
+                        "next_action": (
+                            "Check the saved draft against the run goal and the reviewed replies. "
+                            "Finalize when the evidence and required work support it."
+                        ),
+                    }
+            if checkpoint:
+                proposed = {**index, "task": {**index["task"], "peer_review_checkpoint": checkpoint}}
+                size = measure(proposed)
+                if allowance is None or size is not None and size <= allowance:
+                    index = proposed
+                    actor = self.store.get("agent_instance", actor_id, 1)
+                    focus = {
+                        "evidence_preparation_synthesis": (
+                            "Use material peer feedback to finish the requested deliverable."
+                        ),
+                        "independent_methods_reviewer_critic": (
+                            "Focus on changes that could affect the conclusion. Revisit a saved review "
+                            "when a revision or new evidence could change it."
+                        ),
+                    }.get(actor["body"].get("role_id") if actor else None)
+                    if focus:
+                        checkpoint["role_focus"] = focus
+                        size = measure(index)
+                        if allowance is not None and size is not None and size > allowance:
+                            checkpoint.pop("role_focus")
         try:
-            _messages([*past, {"role": "user", "content": canonical(index)}])
+            _messages([*past, {"role": "user", "content": encode_index(index)}])
         except ModelPreflightError as exc:
             raise ContextError("Retained report history has an invalid tool exchange") from exc
         final_size = measure(index)
@@ -8147,7 +10529,7 @@ class WorkingContext:
             ref(config),
             ref(current_task),
             _unique(sources),
-            [*past, {"role": "user", "content": canonical(index)}],
+            [*past, {"role": "user", "content": encode_index(index)}],
             _unique(included),
             tuple(omissions[position] for position in sorted(remaining_positions))
             + tuple(routine_omissions)
@@ -8166,6 +10548,7 @@ class WorkingContext:
             tuple({(item["kind"], item["id"], item["version"]): item
                    for item in conversation_dependencies}.values()),
             selected_source_inputs,
+            ref(control) if control is not None else None,
         )
 
     def _peer_message_text_access(self, message: dict) -> dict:
@@ -8307,7 +10690,7 @@ class WorkingContext:
             raise ContextError("An exact context inclusion reference is required")
         inclusion = self.store.get(**inclusion_ref)
         if inclusion is None or inclusion["body"].get("mission_id") != mission_id:
-            raise ContextError("Context inclusion is unavailable in this mission")
+            raise ContextError(CONTEXT_PAGE_INCLUSION_HINT)
         saved = inclusion["body"]
         call = self.store.get(**saved["call_ref"])
         config = self.store.get(**saved["configuration_ref"])
@@ -8325,7 +10708,7 @@ class WorkingContext:
             or call["body"].get("configuration_sha256")
             != config["body"].get("configuration_sha256")
         ):
-            raise ContextError("Context inclusion belongs to another peer or task")
+            raise ContextError(CONTEXT_PAGE_INCLUSION_HINT)
         omissions = saved.get("omitted")
         if not isinstance(omissions, list) or cursor > len(omissions):
             raise ContextError("Saved omission page is unavailable")
@@ -8461,6 +10844,15 @@ class WorkingContext:
                 "run_scope_detail", "parent_scope_detail", "followup_target_detail"
             }:
                 permitted = authorized_followup(pointer, omission["type"])
+            elif kind == "report" and omission.get("type") == "contribution":
+                producer_ref = body.get("producer_attempt_ref")
+                producer = self.store.get(**producer_ref) if isinstance(producer_ref, dict) else None
+                permitted = bool(
+                    body.get("run_id") == (saved.get("run_ref") or {}).get("id")
+                    and producer is not None
+                    and producer["body"].get("task_id") == task_id
+                    and producer["body"].get("agentId") != actor_id
+                )
             elif kind in {"board_dissent", "board_outcome"}:
                 permitted = body.get("proposal_ref", {}).get("id") == task_id
             elif kind == "peer_update_uptake":
@@ -8510,6 +10902,8 @@ class WorkingContext:
                     answer_count=len(body.get("answer_refs", [])),
                     recent_answer_refs=body.get("answer_refs", [])[-2:],
                 )
+                if "covered_by_request_ref" in body:
+                    summary["covered_by_request_ref"] = body["covered_by_request_ref"]
             elif kind == "mission_user_input":
                 summary.update({"origin": body["origin"], "input_kind": body["kind"],
                                 "text": preview(body["text"]),
@@ -8779,6 +11173,7 @@ class WorkingContext:
                 "status",
                 "answer_refs",
                 "accepted_answer_ref",
+                "covered_by_request_ref",
                 "expected_artifact",
                 "cause_ref",
                 "message_ref",
@@ -8985,6 +11380,53 @@ class WorkingContext:
 
     # Preparation receipt: compare the working view with the exact saved request
     # before recording inclusion. Provider execution needs separate evidence.
+    def require_current_system_memory(self, intent_ref: dict) -> None:
+        """Fence a prepared packet if a shown advisory lesson was superseded."""
+        intent = self.store.get(**intent_ref)
+        if intent is None or intent["kind"] != "model_request_intent":
+            raise ContextError("Saved model request intent is unavailable")
+        try:
+            packet = json.loads(self.store.read_blob(intent["body"]["blob"]["sha256"]))
+        except (KeyError, TypeError, ValueError, StateError) as exc:
+            raise ContextError("Prepared memory context is malformed") from exc
+        if not isinstance(packet, dict) or not isinstance(packet.get("messages"), list):
+            raise ContextError("Prepared memory context is malformed")
+        cards = []
+        for message in packet["messages"]:
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            try:
+                index = json.loads(message.get("content", ""))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(index, dict) and "system_memory" in index:
+                if index.get("schema") != "ora.working_context.v4":
+                    raise ContextError("Prepared memory context has no current working index")
+                cards.append(index["system_memory"])
+        if not cards:
+            return
+        memory = SystemMemory(self.system_memory_store)
+        for card in cards:
+            if (not isinstance(card, dict)
+                    or card.get("authority") != "reviewed_prior_run_advisory_not_source_evidence"
+                    or card.get("store_id") != memory.store_id
+                    or not isinstance(card.get("shown"), list)):
+                raise ContextError("Prepared reviewed-lesson index changed")
+            for row in card["shown"]:
+                if (not isinstance(row, dict) or not isinstance(row.get("ref"), dict)
+                        or row["ref"].get("kind") != "system_memory_lesson"):
+                    raise ContextError("Prepared reviewed-lesson reference is malformed")
+                pointer = row["ref"]
+                try:
+                    current = memory.read(lesson_id=pointer["id"], version=pointer["version"])
+                except (SystemMemoryError, KeyError, TypeError, ValueError) as exc:
+                    raise ContextError("Prepared reviewed lesson is stale or unavailable") from exc
+                if (current["ref"] != pointer
+                        or row.get("trigger") != current["trigger"]
+                        or "correction" in row
+                        and row["correction"] != current["correction"]):
+                    raise ContextError("Prepared reviewed lesson differs from current text")
+
     def save_inclusion(self, operation_id: str, pack: ContextPack, intent_ref: dict) -> dict:
         """Bind prepared context to actual saved request bytes, without claiming uptake."""
         intent = self.store.get(**intent_ref)
@@ -9001,6 +11443,7 @@ class WorkingContext:
         actual = json.loads(self.store.read_blob(body["blob"]["sha256"]))
         if actual.get("messages", [])[-len(pack.messages) :] != pack.messages:
             raise ContextError("Prepared model messages differ from assembled context")
+        self.require_current_system_memory(intent_ref)
         dependency_refs = self.context_source_dependency_refs(pack)
         if tuple(body.get("context_source_dependency_refs", [])) != dependency_refs:
             raise ContextError("Prepared source dependencies differ from assembled context")

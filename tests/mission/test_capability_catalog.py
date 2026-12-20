@@ -115,22 +115,22 @@ def test_every_available_tool_has_a_label_and_serialized_description(tmp_path, m
         "Catalog inspection does not call a provider"))
     try:
         complete = (COMMON_TOOL_IDS | TOOL_SCHEMAS.keys()) - UNHANDLED_COMMON_TOOLS
-        for catalog in (host.parallel_peer_turn_catalog, host.parallel_catalog, host.catalog,
-                        host.planning_v1_catalog, host.legacy_catalog):
-            expected = (complete if catalog is host.parallel_peer_turn_catalog
-                        else complete - {"peer_turn"} if catalog is host.parallel_catalog
-                        else complete - PARALLEL_TOOLS - {"peer_turn"}
-                        if catalog is host.catalog
-                        else complete - PARALLEL_TOOLS - {
-                            "peer_turn", "modify_plan", "decline_peer_request",
-                        })
-            assert expected <= catalog.tools.keys()
-            assert ("modify_plan" in catalog.tools) is (catalog in (
-                host.parallel_peer_turn_catalog, host.parallel_catalog, host.catalog,
-            ))
-            assert ("decline_peer_request" in catalog.tools) is (catalog in (
-                host.parallel_peer_turn_catalog, host.parallel_catalog, host.catalog,
-            ))
+        before_memory = complete - {"read_system_memory"}
+        before_draft = before_memory - {"prepare_draft_review"}
+        before_turns = before_draft - {"peer_turn"}
+        before_parallel = before_turns - PARALLEL_TOOLS
+        older = before_parallel - {"modify_plan", "decline_peer_request"}
+        for catalog, expected in (
+            (host.linked_peer_decline_catalog, complete),
+            (host.system_memory_catalog, complete),
+            (host.parallel_peer_turn_catalog, before_memory),
+            (host.parallel_peer_turn_legacy_catalog, before_draft),
+            (host.parallel_catalog, before_turns),
+            (host.catalog, before_parallel),
+            (host.planning_v1_catalog, older),
+            (host.legacy_catalog, older),
+        ):
+            assert catalog.tools.keys() & complete == expected
             descriptors = {name: catalog.tools[name].descriptor() for name in expected}
             assert all(TOOL_PURPOSES[name].strip() for name in expected)
             assert all(descriptors[name].get("description", "").strip() for name in expected)
@@ -274,19 +274,20 @@ def test_critic_can_request_granted_note_tool_without_discovery(tmp_path, monkey
         instructions = packet["messages"][0]["content"]
         paragraphs = instructions.split("\n\n")
         assert sum(part.startswith("You are ") for part in paragraphs) == 1
-        assert paragraphs[0].startswith("Call attached local functions directly;")
-        assert "request_first_local_functions" in paragraphs[0]
-        assert "request_capability" in paragraphs[0]
-        assert "selected_for_next_turn and an attached schema" in paragraphs[0]
-        assert "not_ready_local_functions data prerequisites" in paragraphs[0]
-        assert instructions.count("Call attached local functions directly;") == 1
-        assert instructions.index("selected_for_next_turn and an attached schema") < instructions.index(
-            "Choose research and completion"
-        ) < instructions.index("Role capability catalog: ")
-        assert "request_capability" in paragraphs[0] and "exact tool_id" in paragraphs[0]
-        assert "without attached schemas are not callable" in paragraphs[0]
-        assert "do not request them again" in paragraphs[0]
-        assert "native provider turn, never a local function" in paragraphs[0]
+        assert paragraphs[0] == "You are Mxra, an independent methods reviewer peer."
+        guidance = next(part for part in paragraphs if part.startswith("## Choose and use tools"))
+        assert guidance.count("\n- ") == 6
+        assert "**Use now.** call_now_local_functions" in guidance
+        assert "**Request first.** If a needed local tool is eligible but unattached" in guidance
+        assert "**Use after attachment.** selected_for_next_turn" in guidance
+        assert "**Blocked.** For not_ready_local_functions" in guidance
+        for term in (
+            "request_first_local_functions", "request_first_rule", "unavailable_now",
+            "request_capability", "exact tool_id", "selected_for_next_turn",
+            "schema appears in the next request", "not_ready_local_functions", "request_first_native_tools",
+        ):
+            assert term in guidance
+        assert instructions.index(guidance) < instructions.index("Role capability catalog: ")
         assert "Separately requested tools persist until release_capability" in instructions
         index = _index(instructions)
         assert index["schema"] == "ora.role_capability_catalog.purposes.v2"
@@ -452,8 +453,9 @@ def test_role_catalog_lists_active_mandatory_skill_and_supported_tools(tmp_path,
         assert len(seen) == 1
         instructions = seen[0]["messages"][0]["content"]
         index = _index(instructions)
-        assert list(index["skills"]) == ["evidence-linking", "general-web-discovery", "task-planning"]
-        assert index["skills"]["task-planning"]["state"] == "available_to_activate"
+        optional = ["publication-review", "research-action-review", "study-appraisal", "task-planning"]
+        assert list(index["skills"]) == ["evidence-linking", "general-web-discovery", *optional]
+        assert all(index["skills"][name]["state"] == "available_to_activate" for name in optional)
         assert index["skills"]["general-web-discovery"]["state"] == "active"
         assert "# General web discovery" in instructions
         assert index["skills"]["evidence-linking"]["state"] == "active"
@@ -467,8 +469,8 @@ def test_role_catalog_lists_active_mandatory_skill_and_supported_tools(tmp_path,
         # optional skill bodies or tool argument schemas.
         assert {"search_saved_passages", "search_scholarly", "search_web",
                 "browser_search"} <= set(names)
-        assert "Quick web lookup" in instructions and "Research web search" in instructions
-        assert "Choose the lane by information need" in instructions
+        assert 'mode="quick"' in instructions and 'mode="research"' in instructions
+        assert "Choose a search route" in instructions
         assert {"read_search_results", "cancel_search", "render_source"} <= set(names)
         attached = {item["function"]["name"] for item in seen[0]["tools"]}
         assert not {"search_web", "read_search_results", "cancel_search", "render_source"} & attached

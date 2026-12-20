@@ -16,7 +16,8 @@ from ora.state import StateError
 from tests.mission.test_service import ROOT, answer, drain, service, tool
 
 
-def test_optional_activation_release_and_explicit_tools_survive_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("alias", ["agent-synthesis", "agent-critique"])
+def test_optional_activation_release_and_explicit_tools_survive_restart(tmp_path, monkeypatch, alias):
     requests = []
 
     def transport(request, *, timeout):
@@ -56,10 +57,10 @@ def test_optional_activation_release_and_explicit_tools_survive_restart(tmp_path
 
     host = service(tmp_path, monkeypatch, transport)
     run = host.start(LiveStartRequest(request_id="skill-lifecycle", question="Appraise synthetic evidence",
-                                     agent_ids=["agent-critique"]))
+                                     agent_ids=[alias]))
     for _ in range(300):
         host._drive_run(host._run(run.run_id))
-        control = host._control(run.run_id, "agent-critique")
+        control = host._control(run.run_id, alias)
         if control["body"].get("active_skill_ids") and control["body"]["phase"] == "ready_model":
             break
         time.sleep(0.01)
@@ -74,7 +75,7 @@ def test_optional_activation_release_and_explicit_tools_survive_restart(tmp_path
         assert resumed.state(run.run_id).snapshot.mission.status == "completed"
         assert len(requests) == 7
         assert resumed._run(run.run_id)["body"]["skill_catalog"] == pins
-        control = resumed._control(run.run_id, "agent-critique")
+        control = resumed._control(run.run_id, alias)
         assert control["body"]["active_skill_ids"] == []
         assert control["body"]["requested_capabilities"] == []
         calls = resumed.store.records("agent_call")
@@ -85,7 +86,7 @@ def test_optional_activation_release_and_explicit_tools_survive_restart(tmp_path
         resumed.close()
     after_release = service(tmp_path, monkeypatch, transport)
     try:
-        control = after_release._control(run.run_id, "agent-critique")
+        control = after_release._control(run.run_id, alias)
         config = after_release._configuration(control)
         exposed, _ = after_release._exposed_tools(control, config)
         assert "study-appraisal" not in config["body"]["skills"]
@@ -94,7 +95,7 @@ def test_optional_activation_release_and_explicit_tools_survive_restart(tmp_path
         after_release.close()
 
 
-@pytest.mark.parametrize("skill_id", ["unknown-skill", "study-appraisal", "evidence-linking"])
+@pytest.mark.parametrize("skill_id", ["unknown-skill", "evidence-linking"])
 def test_unknown_ungranted_and_mandatory_activation_rejected(tmp_path, monkeypatch, skill_id):
     requests = []
 
@@ -164,6 +165,75 @@ def test_legacy_run_keeps_eager_instructions_without_lifecycle_exposure(tmp_path
         assert "# Study appraisal" in config["body"]["instructions"]
         exposed, _ = host._exposed_tools(control, config)
         assert "activate_skill" not in exposed
+    finally:
+        host.close()
+
+
+def test_pre_lifecycle_synthesis_keeps_original_eager_skills(tmp_path, monkeypatch):
+    host = service(tmp_path, monkeypatch, lambda request, *, timeout: answer("Unused", 1))
+    try:
+        receipt = host.start(LiveStartRequest(request_id="legacy-synthesis-skills",
+                                             question="Synthetic question",
+                                             agent_ids=["agent-synthesis"]))
+        run = host._run(receipt.run_id)
+        body = {key: value for key, value in run["body"].items()
+                if key not in {"skill_lifecycle_version", "skill_catalog"}}
+        host._save("mission_run", run["id"], body, mission_id=body["mission_id"],
+                   operation_id="legacy-synthesis-fixture")
+        control = host._control(receipt.run_id, "agent-synthesis")
+        config = host._configuration(control)
+        assert "study-appraisal" not in config["body"]["skills"]
+        assert "# Study appraisal" not in config["body"]["instructions"]
+        assert "publication-review" not in config["body"]["skills"]
+        assert "# Publication review" not in config["body"]["instructions"]
+        assert "# Evidence linking" in config["body"]["instructions"]
+    finally:
+        host.close()
+
+
+def test_saved_synthesis_skill_pin_does_not_gain_later_optional_grant(tmp_path, monkeypatch):
+    host = service(tmp_path, monkeypatch, lambda request, *, timeout: answer("Unused", 1))
+    try:
+        receipt = host.start(LiveStartRequest(request_id="older-synthesis-pins",
+                                             question="Synthetic question",
+                                             agent_ids=["agent-synthesis"]))
+        run = host._run(receipt.run_id)
+        older = copy.deepcopy(run["body"])
+        older["skill_catalog"]["evidence_preparation_synthesis"].pop("study-appraisal")
+        host._save("mission_run", run["id"], older,
+                   mission_id=older["mission_id"], operation_id="older-pins-fixture")
+        control = host._control(receipt.run_id, "agent-synthesis")
+        config = host._configuration(control)
+        assert "study-appraisal" not in config["body"]["skills"]
+        assert '"study-appraisal"' not in config["body"]["instructions"]
+        active = {**control, "body": {**control["body"],
+                                      "active_skill_ids": ["study-appraisal"]}}
+        with pytest.raises(StateError, match="not pinned"):
+            host._configuration(active)
+    finally:
+        host.close()
+
+
+def test_saved_run_without_publication_review_pin_keeps_older_catalog(tmp_path, monkeypatch):
+    host = service(tmp_path, monkeypatch, lambda request, *, timeout: answer("Unused", 1))
+    try:
+        receipt = host.start(LiveStartRequest(
+            request_id="older-publication-review-pins", question="Synthetic question",
+            agent_ids=["agent-synthesis"],
+        ))
+        run = host._run(receipt.run_id)
+        older = copy.deepcopy(run["body"])
+        older.pop("publication_review_version")
+        older["skill_catalog"]["evidence_preparation_synthesis"].pop("publication-review")
+        host._save("mission_run", run["id"], older,
+                   mission_id=older["mission_id"], operation_id="older-review-pins-fixture")
+        control = host._control(receipt.run_id, "agent-synthesis")
+        config = host._configuration(control)
+        assert '"publication-review"' not in config["body"]["instructions"]
+        assert "prepare_draft_review" not in config["body"]["instructions"]
+        assert "prepare_draft_review" not in config["body"]["permitted_tools"]
+        exposed, _ = host._exposed_tools(control, config)
+        assert "prepare_draft_review" not in exposed
     finally:
         host.close()
 

@@ -31,6 +31,7 @@ from ora.state import StateStore
 from ora.state.source_lineage import inherited_public_source
 from ora.state.store import Transaction, canonical
 
+from .gemini_profiles import GEMINI_ENDPOINT, GEMINI_MODEL
 from .groq import (
     URL,
     CallConfiguration,
@@ -40,17 +41,21 @@ from .groq import (
     PreparedCall,
     SourceUse,
 )
+from .openrouter_profiles import OPENROUTER_ENDPOINT, OPENROUTER_MODEL
 from .output_limits import output_limit_observation
 from .profiles import SUPPORTED_MODELS, supported_reasoning
 from .reasoning_artifacts import (
     export_receipt_reasoning,
     record_export_failure,
 )
+from .router import SelectedModelAdapter
 from .token_estimate import (
     LEGACY_BASIS,
+    OPENROUTER_BASIS,
     QWEN_SURROGATE_BASIS,
     QWEN_TEMPLATE_BASIS,
     QWEN_TEMPLATE_LOW_BASIS,
+    QWEN_TEMPLATE_NONE_BASIS,
     TOKENIZER_BASIS,
     TOKENIZER_BASIS_V1,
     TOKENIZER_BASIS_V2,
@@ -345,14 +350,14 @@ class ModelSession:
     """Prepare, invoke and capture one selected-model call against saved state."""
 
     def __init__(self, store: StateStore, project_root: Path, *,
-                 adapter: GroqSelectedAdapter | None = None,
+                 adapter: GroqSelectedAdapter | SelectedModelAdapter | None = None,
                  journal: TraceJournal | None = None,
                  limit_observer: Callable[[StateStore, dict], object] | None = None,
                  capture_raw_success: bool = False) -> None:
         if type(capture_raw_success) is not bool:
             raise SessionError("Raw response capture opt-in must be boolean")
         self.store = store
-        self.adapter = adapter or GroqSelectedAdapter(project_root)
+        self.adapter = adapter or SelectedModelAdapter(project_root)
         if capture_raw_success and not callable(getattr(self.adapter, "invoke_with_raw", None)):
             raise SessionError("Raw response capture needs the selected Groq adapter")
         self.journal = journal or TraceJournal(store)
@@ -389,8 +394,13 @@ class ModelSession:
             raise SessionError("Call actor is unavailable in its mission")
         if _sha(saved["instructions"].encode()) != saved.get("instructions_sha256"):
             raise SessionError("Saved instructions changed")
-        if (body["provider"] != "groq" or body["endpoint"] != URL
-                or body["model_id"] not in SUPPORTED_MODELS):
+        if not ((body["provider"] == "groq" and body["endpoint"] == URL
+                 and body["model_id"] in SUPPORTED_MODELS)
+                or (body["provider"] == "gemini" and body["endpoint"] == GEMINI_ENDPOINT
+                    and body["model_id"] == GEMINI_MODEL)
+                or (body["provider"] == "openrouter"
+                    and body["endpoint"] == OPENROUTER_ENDPOINT
+                    and body["model_id"] == OPENROUTER_MODEL)):
             raise SessionError("Selected provider, endpoint or model is unsupported")
         return call, config, actor
 
@@ -775,7 +785,9 @@ class ModelSession:
                 or saved.get("basis") not in {
                     LEGACY_BASIS, TOKENIZER_BASIS_V1, TOKENIZER_BASIS_V2,
                     TOKENIZER_BASIS_V3, TOKENIZER_BASIS, QWEN_SURROGATE_BASIS,
+                    OPENROUTER_BASIS,
                     QWEN_TEMPLATE_BASIS, QWEN_TEMPLATE_LOW_BASIS,
+                    QWEN_TEMPLATE_NONE_BASIS,
                 }):
             raise SessionError("Saved request token estimate is invalid")
         try:
@@ -836,6 +848,7 @@ class ModelSession:
             body=body, request_sha256=saved["request_sha256"],
             credential_profile=selected.credential_profile,
             quota_domain=selected.quota_domain,
+            provider=selected.provider, endpoint=selected.endpoint,
         )
         return SessionPrepared(intent_ref, prepared)
 
@@ -981,7 +994,7 @@ class ModelSession:
         if output_limit is not None:
             receipt_body["output_rate_limit_observation"] = output_limit
         usage = [{"receipt_id": f"{intent['id']}:{outcome.provider_request_id or outcome.response_sha256 or 'unknown'}",
-                  "scope": "groq:selected-model", "unit": key, "amount": value,
+                  "scope": f"{prepared.request.provider}:selected-model", "unit": key, "amount": value,
                   "basis": "observed"}
                  for key, value in outcome.usage.items() if key.endswith("_tokens")]
         receipt_id = f"model-response:{intent['id']}"

@@ -12,6 +12,7 @@ from ora.contracts.models import LiveStartRequest
 from ora.coordination.board import ref
 from ora.coordination.mailbox import PeerMailbox
 from ora.evidence import read_source_window
+from ora.mission.model_bindings import resolve_agent_model
 from ora.mission.source_context import plan_source_turn
 from ora.state.store import canonical
 from tests.mission.test_service import MODEL, service
@@ -19,6 +20,11 @@ from tests.mission.test_service import MODEL, service
 
 def _saved_tool_request(host, control, *, response_id, tool_id, name, arguments, result,
                         completion_tokens=6):
+    if (name == "read_source_window" and isinstance(result, dict)
+            and "source_position" in result
+            and resolve_agent_model(host._run(control["body"]["run_id"])["body"],
+                                    control["body"]["alias"])["provider"] != "openrouter"):
+        result = {key: value for key, value in result.items() if key != "source_position"}
     private = host.store.put_blob(canonical({
         "content": None,
         "tool_calls": [{"id": tool_id, "type": "function", "function": {

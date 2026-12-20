@@ -6,13 +6,17 @@ offline checks, [`os-qualify-run`](../../.agents/skills/os-qualify-run/SKILL.md)
 for research-run diagnostics across stages (with runtime-specific inspection
 guidance), [`os-eval-testing`](../../.agents/skills/os-eval-testing/SKILL.md)
 for realistic natural-language tasks and progressive evaluation across conditions,
+[`os-visualize-evaluation`](../../.agents/skills/os-visualize-evaluation/SKILL.md)
+for an interactive workflow with the same planned steps and evidence-backed
+results, separate from the full report,
 [`os-run-details`](../../.agents/skills/os-run-details/SKILL.md) for an end-to-end
 saved-run account in chat or a requested private report, with numbered steps,
 diagnostics and linked technical evidence,
 [`os-quick-run`](../../.agents/skills/os-quick-run/SKILL.md) for one immediate,
 bounded live API case followed by that saved-run account,
-[`os-groq-usage`](../../.agents/skills/os-groq-usage/SKILL.md) for daily Groq token
-accounting by credential profile and dated quota observations,
+[`os-model-usage`](../../.agents/skills/os-model-usage/SKILL.md) for separate
+Groq/OpenRouter daily token accounting, OpenRouter reported cost, and dated
+Groq quota observations,
 [`os-corpus-maintenance`](../../.agents/skills/os-corpus-maintenance/SKILL.md) for
 offline corpus readiness and versioned archive/index update planning, and
 [`os-review-atlas`](../../.agents/skills/os-review-atlas/SKILL.md) for visual
@@ -30,7 +34,7 @@ This package supplies a small, runnable role-to-skill skeleton. It is separate f
 
 | Component | Caller and input → output | Dependencies, state, effects | Lowest proof |
 | --- | --- | --- | --- |
-| `roles/roles.json` and `runtime_skills/registry.json` | Package loader; nine plan role IDs and four skill manifest paths → validated role-to-skill references | No external service or durable state; versioned file references | Exact names, duplicate and incompatible-reference tests |
+| `roles/roles.json` and `runtime_skills/registry.json` | Package loader; nine plan role IDs and six current skill manifest paths → validated role-to-skill references | No external service or durable state; versioned file references | Exact names, duplicate and incompatible-reference tests |
 | `ora.skills.load_registry` | Host/parent check wrapper; project root and available capability names → loaded skills plus scoped unavailable reasons | Canonical Pydantic contracts and the selected environment; read-only files and imports | Missing required file, optional specialist, version and dependency tests |
 | `ora.skills.prepare_claim_link` | Evidence preparation or critic; canonical `EvidencePacket`, claim, existing locator and relation → candidate link with artifact ID/version/hash and pending semantic review | Project-owned helper, no durable write or network; requires a source-read capability from the eventual host | Example output, missing-locator and wrong-contract tests |
 | `ora.skills.prepare_result_appraisal` | Independent methods reviewer; canonical packet and exact result/method/judgments → result-scoped appraisal record pending independent check | Project-owned helper, no durable write or network; specialist capability may be unavailable without disabling shared evidence linking | Four-judgment example, unknown method detail and malformed-record tests |
@@ -40,9 +44,9 @@ The `source_read_by_id` and `study_appraisal` capability names are host-facing r
 
 ## The research skill packages
 
-`evidence-linking` v1.0.3 is shared by **Evidence preparation and synthesis** and **Independent methods reviewer and critic**. It requires an exact source locator, preserves source-copy identity and access surface, distinguishes support, challenge and context, and leaves semantic entailment pending. Its instructions now require a final claim-by-claim comparison with inspected source text, including design/timing labels, derived categories and operational judgments. A source-reading tool confirms access to text, not semantic support. `study-appraisal` v1.0.3 belongs to the critic role. It asks the agent to choose a design-appropriate method and keep reporting completeness, risk of bias, applicability and precision separate for one outcome/comparison/time point. The helpers check presence and lineage; they do **not** choose a method or certify study validity. The examples remain synthetic and helper behavior is unchanged.
+`evidence-linking` v1.0.3 is shared by **Evidence preparation and synthesis** and **Independent methods reviewer and critic**. It requires an exact source locator, preserves source-copy identity and access surface, distinguishes support, challenge and context, and leaves semantic entailment pending. Its instructions require a final claim-by-claim comparison with inspected source text, including design/timing labels, derived categories and operational judgments. A source-reading tool confirms access to text, not semantic support. `study-appraisal` v1.0.3 is optional for both roles, so Sage, Neat, Mxra, and Baxt can activate it. It asks the agent to choose a design-appropriate method and keep reporting completeness, risk of bias, applicability and precision separate for one outcome/comparison/time point. The helpers check presence and lineage; they do **not** choose a method or certify study validity. The examples remain synthetic and helper behavior is unchanged.
 
-`general-web-discovery` v2.0.0 supplies short default guidance for all nine roles. It distinguishes targeted `search_web(mode="quick")` lookups from broader `research` rounds, directs agents to read or cancel existing operations, and keeps discovery candidates separate from inspected source passages. The backend implements Exa-first retrieval and configured fallbacks; the skill supplies guidance, not a separate search executor. Agents can explicitly select Groq browsing or render a page after ordinary extraction. Richer guidance is available through `read_skill_resource`. Package tests verify instructions and contracts, not natural model choice or scientific usefulness; historical runs retain the pinned v1 package.
+`general-web-discovery` v3.0.1 supplies short default guidance for all nine roles. Its sections cover route selection, peer coordination and result review, and source verification. It distinguishes targeted `search_web(mode="quick")` lookups from broader `research` rounds, directs agents to read or cancel existing operations, and keeps discovery candidates separate from inspected source passages. The backend implements Exa-first retrieval and configured fallbacks; the skill supplies guidance, not a separate search executor. Agents can explicitly select Groq browsing or render a page after ordinary extraction. Richer guidance is available through `read_skill_resource`. Package tests verify instructions and contracts, not natural model choice or scientific usefulness; historical runs retain their pinned package, including v3.0.0.
 
 Each package has concise and richer instructions, a simulated input/output example,
 and a manifest with stable ID/version, file hashes, input description, required
@@ -59,8 +63,11 @@ The [selected-model comparison](model-fit.md) tested v1.0.0 concise/rich variant
 
 ## Integration and versioning
 
-`task-planning` v2.0.0 is optional guidance for every research role. It helps
+`task-planning` v2.0.1 is optional guidance for every research role. It helps
 agents frame and revise complex work while leaving simple questions lightweight.
+The guidance revision links plan changes to observed tool and peer feedback while
+keeping planned steps distinct from executed effects. Saved v2.0.0 pins resolve
+the exact archived package; plan tool schemas and effects are unchanged.
 Its `save_plan` (create), `modify_plan` (targeted revision) and `read_plan` tools
 use the existing versioned working-note store and deferred capability selection.
 A first planning-tool selection or use also delivers the optional concise
@@ -69,12 +76,30 @@ executable helper; existing helper-backed manifests keep their provenance
 requirements. See [runtime planning](stage4-planning.md) for state, churn,
 source-use and proof boundaries.
 
+`publication-review` v1.0.0 is optional for the synthesis and critic roles.
+Its `prepare_draft_review` tool saves a versioned provisional draft beside exact
+currently permitted checked passages and current optional-work controls for a
+later model decision. It does not certify semantic support or gate direct
+`publish_result`. Large results use the saved-result reader; current source use
+is rechecked on replay. `research-action-review` v1.0.0 is optional for all nine
+roles and instruction-only. It suggests a small evidence gap → authorized tool →
+actual host result → adjusted next action → source-support check cycle. It
+grants no tool and requires no visible reasoning transcript or fixed pipeline.
+Both additions have scripted serialized-request tests; natural model uptake and
+scientific benefit remain unproven.
+
 New mission runs pin the role catalog, load general-web-discovery for every role,
-and keep evidence-linking instructions loaded where required. Optional study-appraisal instructions are advertised and
+and keep evidence-linking instructions loaded where required. Optional study-appraisal, publication-review, and research-action-review instructions are advertised and
 loaded only after the peer activates them; explicit release removes those
 instructions and associated tools unless independently requested. Older saved
 runs keep their eager loading policy. The [context-efficiency guide](stage4-context-efficiency.md)
 owns activation, release and the separate model-quality qualification boundary.
+
+Each current package has an exact dated snapshot under its `revisions/` folder,
+named for the snapshot date and skill version. These files support later
+comparison without adding dates to model-facing skill IDs or prompts. Existing
+legacy `v1/` and `v2/` paths remain available for their historical pins; a
+snapshot alone does not grant a saved run a newer skill.
 
 The registry resolves required files inside the project root and verifies their SHA-256. A content change requires review, a skill/manifest version decision and updated hashes; it cannot silently replace instructions or helper code for a resumed attempt. The loader checks that role references request the available exact version. Existing attempts keep their recorded skill and helper hash. A helper output is an **internal candidate record** until the parent runtime adopts an appropriate shared wire contract; this package does not invent a competing API schema.
 
@@ -99,7 +124,7 @@ Default checks make no live provider calls.
 
 | Requirement | Established | Separate work |
 | --- | --- | --- |
-| Shared and specialist packages | Four versioned packages with synthetic examples; all roles share web discovery and optional planning, and two roles share evidence linking | Broader held-out scientific qualification |
+| Shared and specialist packages | Six current versioned packages with synthetic examples; all roles share web discovery, optional planning and optional action review; synthesis and critic also share evidence linking, optional appraisal and optional publication review | Broader held-out scientific qualification |
 | Stable references | Exact role/skill IDs and versions, path/hash validation, canonical `EvidencePacket` | Future public helper-output contracts if runtime callers need them |
 | Dependency failures | Focused errors and optional-specialist isolation | Qualification of each added optional feature |
 | Reuse and isolation | Private mutable state in serial and parallel attempts; retained skill/helper identities | Production persistence, traces and recovery |

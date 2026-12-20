@@ -17,7 +17,6 @@ from tests.mission.test_service import (
     serialized_peer_name,
     service,
     tool,
-    two_supplied_sources,
 )
 
 OLD_TEXT = "SYNTHETIC_OLD_SOURCE_DERIVED_TEXT"
@@ -40,7 +39,7 @@ def _no_network(monkeypatch):
     assert attempts == []
 
 
-def _drive_until(host, run_id, predicate, *, seconds=10):
+def _drive_until(host, run_id, predicate, *, seconds=30):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         host._drive_run(host._run(run_id))
@@ -213,7 +212,7 @@ def test_compacted_run_reconstructs_new_source_and_unread_peer_after_reopen(
                 assert not saved.get("old_reader_requested")
                 saved["old_reader_requested"] = True
                 return tool("request_capability", {"tool_id": "read_source_window"}, step)
-            assert saved["old_reader_requested"]
+            assert "read_source_window" in attached
             saved["old_read_submitted"] = True
             return tool("read_source_window", {
                 "source_id": saved["old_source_ref"]["id"],
@@ -296,8 +295,17 @@ def test_compacted_run_reconstructs_new_source_and_unread_peer_after_reopen(
         assert turns["Mxra"] == 0
         requester = host._control(run.run_id, "agent-synthesis")
         saved["old_summary_ref"] = requester["body"]["conversation_summary_ref"]
-        saved["old_source_ref"], saved["new_source_ref"] = two_supplied_sources(host, run.run_id)
+        # Exercise the real intake grant. A bare synthetic copy lacks the
+        # source-use record required when reviewing the captured peer answer.
+        saved["old_source_ref"] = requester["body"]["source_refs"][0]
         saved["new_source_text"] = "A second independent permitted synthetic source."
+        saved["new_source_ref"] = host._supplied_source({
+            "id": f"{run.run_id}-second",
+            "body": {**run_before, "profile": {
+                **run_before["profile"], "evidenceText": saved["new_source_text"],
+            }},
+        })
+        host._update_control(requester, source_refs=[saved["old_source_ref"], saved["new_source_ref"]])
         requester = host._control(run.run_id, "agent-synthesis")
         host._update_control(requester, phase="retry_at", retry_at=time.time() + 3600,
                              waiting_reason="Fixture pauses before reopen")

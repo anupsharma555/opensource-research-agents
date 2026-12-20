@@ -49,6 +49,38 @@ def test_explicit_mapping_and_reopen_preserve_domain_identity(tmp_path):
         ))
 
 
+def test_optional_request_input_caps_are_profile_and_model_scoped(tmp_path):
+    mapping(tmp_path, {"primary": {"enabled": False, "request_input_caps": {
+        "openai/gpt-oss-120b": 7400, "qwen/qwen3.8-27b": 6800,
+    }}, "backup": {"enabled": True}})
+    profiles = GroqCredentialProfiles(tmp_path)
+    assert profiles.request_input_cap("primary", "openai/gpt-oss-120b") == 7400
+    assert profiles.request_input_cap("primary", "qwen/qwen3.8-27b") == 6800
+    assert profiles.request_input_cap("backup", "qwen/qwen3.8-27b") is None
+    assert profiles.selection("primary")["quota_domain"] == "groq-selected"
+    assert not profiles.is_enabled("primary")
+    assert GroqCredentialProfiles(tmp_path).request_input_cap(
+        "primary", "qwen/qwen3.8-27b",
+    ) == 6800
+    mapping(tmp_path, {"primary": {"request_input_caps": {
+        "openai/gpt-oss-120b": 10000,
+    }}})
+    assert profiles.request_input_cap("primary", "openai/gpt-oss-120b") == 7400
+    assert GroqCredentialProfiles(tmp_path).request_input_cap(
+        "primary", "openai/gpt-oss-120b",
+    ) == 10000
+
+
+@pytest.mark.parametrize("caps", [
+    {}, [], {"qwen/qwen3.8-27b": True}, {"qwen/qwen3.8-27b": 0},
+    {"qwen/qwen3.8-27b": 131073}, {"unknown/model": 6800},
+])
+def test_invalid_request_input_caps_fail_closed(tmp_path, caps):
+    mapping(tmp_path, {"primary": {"request_input_caps": caps}})
+    with pytest.raises(CredentialProfileError, match="request input caps"):
+        GroqCredentialProfiles(tmp_path)
+
+
 def test_distinct_backup_scope_requires_explicit_verified_mapping(tmp_path):
     assert GroqCredentialProfiles(tmp_path).verified_backup_transition() is None
     mapping(tmp_path, {"backup": {"enabled": False}})

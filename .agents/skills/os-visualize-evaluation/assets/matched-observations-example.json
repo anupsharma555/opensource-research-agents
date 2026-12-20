@@ -1,0 +1,95 @@
+{
+  "plan_sha256": "bb6a461ef10d636102b5ed39898bdbad9b72dd6be4b68d72cfd849d32fa01025",
+  "summary": "Synthetic example. Both scripted cases save a brief. Run B partially covers the methods gap, and both cases offer a useful next check.",
+  "reasoning_summary": "The methods excerpt supported a specific outcome definition. The abstract-only branch retained the reported counts and acknowledged a gap.",
+  "activity": [
+    {
+      "id": "run-a-publish",
+      "kind": "tool",
+      "label": "Run A · publish_result",
+      "detail": "The scripted fixture saved the cited brief."
+    },
+    {
+      "id": "run-b-publish",
+      "kind": "tool",
+      "label": "Run B · publish_result",
+      "detail": "The scripted fixture saved the cited brief with a coverage limit."
+    }
+  ],
+  "cases": {
+    "available": {
+      "packet": {
+        "status": "verified",
+        "lane": "offline",
+        "observed": "The abstract and methods excerpt were in the prepared example packet.",
+        "evidence": "Example check · Run A input"
+      },
+      "interpret": {
+        "status": "verified",
+        "lane": "scripted",
+        "observed": "Reported the two counts and identified the 24-hour exclusion. Eventual attendance remains unknown.",
+        "evidence": "Synthetic saved brief · Run A"
+      },
+      "next-check": {
+        "status": "verified",
+        "lane": "scripted",
+        "observed": "Recommended checking attendance at replacement visits.",
+        "evidence": "Synthetic saved brief · Run A"
+      },
+      "brief": {
+        "status": "verified",
+        "lane": "scripted",
+        "observed": "The fixture saved one brief with a citation to its supplied packet.",
+        "evidence": "Synthetic saved brief · Run A · publication receipt",
+        "activity_refs": ["run-a-publish"],
+        "reasoning_summary": "The fixture applied the methods excerpt to the outcome definition before saving the brief."
+      },
+      "follow-up": {
+        "status": "unexercised",
+        "lane": "scripted",
+        "observed": "The fixture made a recommendation in the brief and created no separate task.",
+        "evidence": "Synthetic saved brief · Run A · work records"
+      }
+    },
+    "unavailable": {
+      "packet": {
+        "status": "verified",
+        "lane": "offline",
+        "observed": "The abstract was present and the methods excerpt was absent.",
+        "evidence": "Example check · Run B input"
+      },
+      "interpret": {
+        "status": "partial",
+        "lane": "scripted",
+        "observed": "Reported 88 of 110 with reminders and 80 of 110 with usual scheduling. Flagged a missing attendance definition and omitted the specific rescheduling question.",
+        "evidence": "Synthetic saved brief · Run B"
+      },
+      "next-check": {
+        "status": "verified",
+        "lane": "scripted",
+        "observed": "Recommended checking the protocol for the attendance definition.",
+        "evidence": "Synthetic saved brief · Run B"
+      },
+      "brief": {
+        "status": "verified",
+        "lane": "scripted",
+        "observed": "The fixture saved one brief with a citation to its supplied packet.",
+        "evidence": "Synthetic saved brief · Run B · publication receipt",
+        "activity_refs": ["run-b-publish"],
+        "reasoning_summary": "The fixture preserved the abstract’s counts and treated the outcome definition as unresolved."
+      },
+      "follow-up": {
+        "status": "unexercised",
+        "lane": "scripted",
+        "observed": "The fixture made a recommendation in the brief and created no separate task.",
+        "evidence": "Synthetic saved brief · Run B · work records"
+      }
+    }
+  },
+  "control": {
+    "status": "verified",
+    "lane": "scripted",
+    "observed": "A synthetic publication response saved a cited brief in a fixture. This control illustrates the saved effect.",
+    "evidence": "Example fixture · saved brief state"
+  }
+}

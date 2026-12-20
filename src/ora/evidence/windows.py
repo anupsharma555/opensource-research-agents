@@ -125,6 +125,65 @@ def reading_progress(
     return label + " End of retained text only; whole source reading unverified."
 
 
+def _source_position(
+    blocks: list[Any], selected: list[dict[str, Any]], next_cursor: dict[str, int] | None,
+    *, content: bytes, mime_type: str, block_offset: int, char_offset: int,
+    char_limit: int,
+) -> dict[str, Any]:
+    """Locate this read in retained extracted text, with a sequential estimate."""
+    lengths = [len(block.text) for block in blocks]
+    total = sum(lengths)
+    if selected:
+        first, last = selected[0], selected[-1]
+        start = sum(lengths[:first["block_index"]]) + first["start"]
+        end = sum(lengths[:last["block_index"]]) + last["end"]
+    else:
+        start = end = min(total, sum(lengths[:block_offset]) + char_offset)
+
+    def windows_after(cursor: dict[str, int] | None) -> int:
+        if cursor is None:
+            return 0
+        index = cursor["block_offset"]
+        if index >= len(lengths):
+            return 0
+        remaining_first = max(0, lengths[index] - cursor["char_offset"])
+        return max(1, (remaining_first + char_limit - 1) // char_limit) + sum(
+            max(1, (size + char_limit - 1) // char_limit)
+            for size in lengths[index + 1:]
+        )
+
+    result: dict[str, Any] = {
+        "coordinate_system": "concatenated_retained_extracted_blocks",
+        "char_start": start, "char_end": end, "char_total": total,
+        "chars_remaining": total - end,
+        "block_start": selected[0]["block_index"] if selected else None,
+        "block_end": selected[-1]["block_index"] if selected else None,
+        "block_total": len(blocks),
+        "estimated_total_sequential_windows": sum(
+            max(1, (size + char_limit - 1) // char_limit) for size in lengths
+        ),
+        "estimated_remaining_sequential_windows": windows_after(next_cursor),
+        "window_count_char_limit": char_limit,
+        "window_count_basis": "estimate_one_block_per_window_over_retained_text",
+    }
+    if mime_type == "application/pdf" and selected:
+        pages = [_PDF_PAGE.fullmatch(item["locator"]) for item in selected]
+        if all(match is not None for match in pages):
+            result["page_start"] = int(pages[0].group(1))
+            result["page_end"] = int(pages[-1].group(1))
+            result["page_total_status"] = "unknown"
+    if mime_type == "text/plain" and len(blocks) == 1 and selected:
+        try:
+            exact_text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            exact_text = None
+        if exact_text == blocks[0].text:
+            result["coordinate_system"] = "exact_retained_utf8_text"
+            result["line_start"] = exact_text.count("\n", 0, start) + 1
+            result["line_end"] = exact_text.count("\n", 0, max(start, end - 1)) + 1
+    return result
+
+
 def read_source_window(
     library: EvidenceLibrary, operation_id: str, copy_ref: dict[str, Any], *,
     block_offset: int = 0, block_limit: int = 3,
@@ -181,6 +240,11 @@ def read_source_window(
         omissions.append({"reason": "original_source_is_partial"})
     progress = reading_progress(selected, next_cursor, mime_type=copy["body"]["mime_type"],
                                 total_blocks=len(blocks))
+    position = _source_position(
+        blocks, selected, next_cursor, content=content,
+        mime_type=copy["body"]["mime_type"], block_offset=block_offset,
+        char_offset=char_offset, char_limit=char_limit,
+    )
     reviewed_table = quality["body"].get("table_check")
     selected_pages = {
         int(match.group(1)) for item in selected
@@ -253,6 +317,7 @@ def read_source_window(
             "source_use_ref": use_ref, "passage_refs": passage_refs,
             "passages": previews, "total_blocks": len(blocks),
             "reading_progress": progress,
+            "source_position": position,
             "next_cursor": next_cursor, "omissions": omissions,
             "navigation": navigation,
             "source_selection_omissions": quality["body"].get("selection_omissions", []),

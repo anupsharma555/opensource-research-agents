@@ -91,6 +91,49 @@ def test_answer_reader_supplies_permitted_report_without_another_pointer_hunt(
         )
 
 
+def test_partial_answer_result_keeps_exact_report_continuation_cue(tmp_path):
+    store = StateStore(tmp_path)
+    saved = _fixture(store, body="Long synthetic report. " * 180)
+    context, pack, _ = _pack(store, saved, allowance=1800)
+    inclusion = bind_no_source_pack(store, context, pack, "partial-answer-cue")
+    window = context.read_omitted_record(
+        mission_id="m", actor_id="requester", task_id="requester-task",
+        inclusion_ref=inclusion, pointer=saved["answer_ref"],
+        offset=0, limit=2000,
+    )
+    assert window["related_report_complete"] is False
+    request = store.get(**saved["request_ref"])
+    answer = store.get(**saved["answer_ref"])
+    tool = {"role": "tool", "name": "read_context_record",
+            "content": canonical(window)}
+    cue = context._peer_answer_review_cue(
+        request, answer, mission_id="m", actor_id="requester",
+        task_id="requester-task", inclusion_id=inclusion["id"],
+        visible_messages=[tool],
+    )
+    assert cue["report_delivery"] == "partial_in_current_tool_result"
+    assert cue["question_status"] == "full_in_current_tool_result"
+    assert cue["question_chars"] == len(request["body"]["question"])
+    assert "question" not in cue
+    assert cue["read_request"] == window["related_report_read_request"]
+
+    for field, changed in (
+        ("peer_review", {**window["peer_review"], "question": "Other question"}),
+        ("related_report_read_request", {
+            **window["related_report_read_request"],
+            "offset": window["related_report_read_request"]["offset"] + 1,
+        }),
+    ):
+        tampered = {**window, field: changed}
+        rejected = context._peer_answer_review_cue(
+            request, answer, mission_id="m", actor_id="requester",
+            task_id="requester-task", inclusion_id=inclusion["id"],
+            visible_messages=[{**tool, "content": canonical(tampered)}],
+        )
+        assert rejected.get("report_delivery") != "partial_in_current_tool_result"
+        assert rejected.get("question_status") != "full_in_current_tool_result"
+
+
 def test_reactivated_shared_report_without_producer_lineage_stays_denied(tmp_path):
     store = StateStore(tmp_path)
     saved = _fixture(store)

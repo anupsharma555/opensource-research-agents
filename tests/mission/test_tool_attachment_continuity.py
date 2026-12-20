@@ -116,10 +116,10 @@ def test_same_checkpoint_measures_carried_deferral_vs_full_menu(tmp_path, monkey
             agent_ids=["agent-synthesis"],
         ))
         control = original._control(run.run_id, "agent-synthesis")
-        # Preserve full source input before comparing the same configuration
-        # across two pressure-deferral branches.
+        # Both targets must use the same full role instructions. Switching
+        # guidance at 8192 would invalidate the prior configuration digest.
         original._update_control(control, input_budget={
-            "observed_limit_tokens": 8500, "target_fraction": 0.90,
+            "observed_limit_tokens": 10000, "target_fraction": 0.90,
         })
         ordinary_schedule = original._schedule_model
         checkpointed = []
@@ -132,7 +132,7 @@ def test_same_checkpoint_measures_carried_deferral_vs_full_menu(tmp_path, monkey
                 # executor. Raise only the next admission target equally in
                 # both copies, so a full menu fits and isolates carry-forward.
                 original._update_control(control, input_budget={
-                    "observed_limit_tokens": 10000, "target_fraction": 0.90,
+                    "observed_limit_tokens": 12000, "target_fraction": 0.90,
                 })
                 original.store.backup(checkpoint)
                 checkpointed.append(True)

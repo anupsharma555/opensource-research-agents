@@ -71,6 +71,328 @@ def test_no_call_default(tmp_path, monkeypatch, capsys):
     assert not output.exists()
 
 
+def test_private_pre_http_guard_stops_with_exact_no_effect_marker(tmp_path, monkeypatch):
+    project(tmp_path, monkeypatch)
+    entered = []
+    checked = []
+
+    def opener(*_args, **_kwargs):
+        entered.append(1)
+        pytest.fail("HTTP opener entered after local guard rejection")
+
+    def guard(outgoing):
+        packet = json.loads(outgoing.data)
+        checked.append(hashlib.sha256(outgoing.data).hexdigest())
+        assert packet["model"] == MODEL
+        raise AssertionError("private evaluator expected an inline source")
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", opener)
+    folder = tmp_path / ".local/search-validation/guard-no-effect"
+    start_request = {
+        "request_id": "synthetic-guard-no-effect",
+        "question": "Summarize the supplied synthetic note.",
+        "evidence_text": "The synthetic note reports a bounded observation.",
+        "agent_ids": ["agent-synthesis"], "credential_profile": "primary",
+    }
+    observed = runner.run_case(
+        tmp_path, folder, execution_mode="offline_test",
+        start_request=start_request,
+        model_limit=2, token_limit=20_000, retrieval_limit=0,
+        deadline_seconds=10, pre_http_guard=guard,
+    )
+    assert observed["outcome"] == "pre_http_no_effect"
+    assert observed["settled_or_reserved_tokens"] == 0
+    assert len(checked) == 1 and entered == []
+    budget = json.loads((folder / "budget.json").read_text())
+    assert budget["model_attempts"][0]["no_effect_receipt"]["request_sha256"] == checked[0]
+    store = StateStore(folder / "state", read_only=True)
+    markers = [row for row in store.records("model_dispatch_attempt")
+               if row["body"].get("request_sha256") == checked[0]]
+    assert markers[-1]["body"]["status"] == "blocked_before_external_effect"
+    assert not store.records("model_response_receipt")
+    assert load_run_report(folder, kind="natural_agent")["counts"]["model_http_attempts"] == 0
+
+
+    sent = []
+
+    def accepted(_handler, _class, outgoing, **_kwargs):
+        sent.append(outgoing.data)
+        return response(outgoing, json.dumps(answer(
+            "The synthetic note reports a bounded observation.", 1,
+        ).payload).encode())
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", accepted)
+    continued = tmp_path / ".local/search-validation/guard-no-effect-resume"
+    resumed = runner.run_case(
+        tmp_path, continued, execution_mode="offline_test",
+        start_request=start_request, resume_case=folder,
+        model_limit=2, token_limit=20_000, retrieval_limit=0,
+        deadline_seconds=10,
+    )
+    assert resumed["outcome"] == "completed"
+    assert resumed["model_attempts"] == len(sent) == 1
+    assert resumed["cumulative_accounting"]["unknown_model_reservations"] == 0
+    assert resumed["cumulative_accounting"]["model_http_attempts"] == 1
+    prior = json.loads((continued / "prior-cumulative-budget.json").read_text())
+    assert prior["model_attempts"] == budget["model_attempts"]
+    assert prior["planned_tokens"] == 0
+    assert load_run_report(continued, kind="natural_agent")["counts"]["model_http_attempts"] == 1
+
+    tampered = tmp_path / ".local/search-validation/guard-no-effect-tampered"
+    shutil.copytree(folder, tampered)
+    changed = json.loads((tampered / "budget.json").read_text())
+    changed["model_attempts"][0]["no_effect_receipt"]["opener_entered"] = True
+    (tampered / "budget.json").write_text(json.dumps(changed))
+    forbidden_output = tmp_path / ".local/search-validation/guard-no-effect-refused"
+    with pytest.raises(ValueError, match="closed, settled"):
+        runner.run_case(
+            tmp_path, forbidden_output, execution_mode="offline_test",
+            start_request=start_request, resume_case=tampered,
+            model_limit=2, token_limit=20_000, retrieval_limit=0,
+            deadline_seconds=10,
+        )
+    assert not forbidden_output.exists()
+
+
+def test_private_runner_preserves_actor_routing_for_sage_and_mxra(tmp_path, monkeypatch):
+    project(tmp_path, monkeypatch)
+    (tmp_path / ".local/gemini-credential-profiles.json").write_text(json.dumps({
+        "version": 1, "model": "gemini-3.5-flash-lite",
+        "profiles": {name: {
+            "project_id": f"synthetic-{name}", "project_number": number,
+            "quota_domain": f"gemini-synthetic-{name}",
+            "project_verified": True, "free_tier_verified": True,
+            "enabled": True,
+            "limits": {"requests_per_minute": 15,
+                       "input_tokens_per_minute": 250000,
+                       "requests_per_day": 500},
+        } for name, number in (("primary", "123456"), ("backup", "987654"))},
+    }))
+    monkeypatch.setattr(
+        urllib.request.AbstractHTTPHandler, "do_open",
+        lambda *_args, **_kwargs: pytest.fail("Network opener entered"),
+    )
+    folder = tmp_path / ".local/search-validation/actor-routed-start"
+    request = {
+        "request_id": "synthetic-actor-routed-start",
+        "question": "Compare the supplied synthetic report with an independent appraisal.",
+        "evidence_text": "Synthetic report: both arms improved.",
+        "agent_ids": ["agent-synthesis", "agent-critique"],
+        "required_agent_ids": ["agent-synthesis", "agent-critique"],
+        "actor_routes": True,
+        "agent_models": {
+            "agent-critique": {
+                "model": "qwen/qwen3.8-27b", "reasoning_effort": "medium",
+                "max_completion_tokens": 960,
+            },
+        },
+        "credential_profile": "primary",
+    }
+    result = runner.run_case(
+        tmp_path, folder, execution_mode="offline_test", start_request=request,
+        model_limit=None, token_limit=30_000, retrieval_limit=0,
+        deadline_seconds=5,
+        pre_http_guard=lambda _request: (_ for _ in ()).throw(
+            AssertionError("Offline guard")
+        ),
+    )
+    assert result["outcome"] == "pre_http_no_effect"
+    assert result["model_attempts"] == 0
+    assert result["settled_or_reserved_tokens"] == 0
+    case = json.loads((folder / "case.json").read_text())
+    assert case["actor_routes"] is True
+    frozen_gemini = json.loads((folder / "runtime/.local/gemini-credential-profiles.json").read_text())
+    assert all(profile["enabled"] is False
+               for profile in frozen_gemini["profiles"].values())
+    store = StateStore(folder / "state", read_only=True)
+    budget = json.loads((folder / "budget.json").read_text())
+    assert len(budget["model_attempts"]) == 1
+    assert budget["model_attempts"][0]["state"] == "pre_http_no_effect"
+    assert budget["planned_tokens"] == 0
+    assert len(store.records("model_dispatch_attempt")) == 2
+    assert all(row["body"]["status"] == "blocked_before_external_effect"
+               for row in store.records("model_dispatch_attempt"))
+    assert store.records("model_response_receipt") == []
+    assert all(cap["body"]["attempts"][0]["charged_tokens"] == 0
+               for cap in store.records("capacity_operation"))
+    run = store.get("mission_run", case["run_id"])
+    assert run["body"]["agent_model_binding_version"] == 2
+    bindings = run["body"]["profile"]["agentModelBindings"]
+    assert bindings["agent-synthesis"]["model"] == MODEL
+    assert bindings["agent-critique"]["model"] == "qwen/qwen3.8-27b"
+    lineage = runner._resume_source(
+        tmp_path, folder, request, "offline_test", model_limit=None,
+        token_limit=30_000, retrieval_limit=0, deadline_seconds=5,
+        accounting_only=False, until_complete=False,
+    )
+    assert "private_gemini_profile" in lineage["protected_sha256"]
+    resumed_folder = tmp_path / ".local/search-validation/actor-routed-resume"
+    resumed = runner.run_case(
+        tmp_path, resumed_folder, execution_mode="offline_test",
+        start_request=request, resume_case=folder,
+        model_limit=None, token_limit=30_000, retrieval_limit=0,
+        deadline_seconds=5,
+        pre_http_guard=lambda _request: (_ for _ in ()).throw(
+            AssertionError("Offline copied-state guard")
+        ),
+    )
+    assert resumed["resume_integrity_complete"] is True
+    assert resumed["outcome"] == "pre_http_no_effect"
+    assert resumed["model_attempts"] == 0
+    assert resumed["settled_or_reserved_tokens"] == 0
+    tampered = tmp_path / ".local/search-validation/actor-routed-unknown-sibling"
+    shutil.copytree(folder, tampered, symlinks=True)
+    saved_budget = json.loads((folder / "budget.json").read_text())
+    sibling = next(row for row in StateStore(tampered / "state", read_only=True).records(
+        "model_dispatch_attempt",
+    ) if row["body"]["request_sha256"] != saved_budget["model_attempts"][0][
+        "request_sha256"
+    ])
+    altered_store = StateStore(tampered / "state")
+
+    def lose_no_effect_proof(tx):
+        current = tx.get("model_dispatch_attempt", sibling["id"])
+        return tx.put("model_dispatch_attempt", sibling["id"], {
+            **current["body"], "status": "attempted_external_effect",
+        }, expected_version=current["version"])
+
+    altered_store.transact(
+        "synthetic-sibling-unknown", {}, lose_no_effect_proof,
+        mission_id=run["body"]["mission_id"],
+    )
+    with pytest.raises(ValueError, match="no-effect stop lacks exact saved reconciliation"):
+        runner._resume_source(
+            tmp_path, tampered, request, "offline_test", model_limit=None,
+            token_limit=30_000, retrieval_limit=0, deadline_seconds=5,
+            accounting_only=False, until_complete=False,
+        )
+    charged = tmp_path / ".local/search-validation/actor-routed-charged-sibling"
+    shutil.copytree(folder, charged, symlinks=True)
+    charge_store = StateStore(charged / "state")
+    sibling_work = next(row for row in charge_store.records("executor_work")
+                        if row["body"].get("superseded_intent_ref")
+                        == sibling["body"]["intent_ref"])
+    capacity_id = sibling_work["id"].replace("executor-work:", "executor-cap:", 1)
+
+    def invent_charge(tx):
+        current = tx.get("capacity_operation", capacity_id)
+        attempts = [*current["body"]["attempts"]]
+        attempts[0] = {**attempts[0], "charged_tokens": 1}
+        return tx.put("capacity_operation", capacity_id, {
+            **current["body"], "attempts": attempts,
+        }, expected_version=current["version"])
+
+    charge_store.transact(
+        "synthetic-sibling-charge", {}, invent_charge,
+        mission_id=run["body"]["mission_id"],
+    )
+    with pytest.raises(ValueError, match="no-effect stop lacks exact saved reconciliation"):
+        runner._resume_source(
+            tmp_path, charged, request, "offline_test", model_limit=None,
+            token_limit=30_000, retrieval_limit=0, deadline_seconds=5,
+            accounting_only=False, until_complete=False,
+        )
+    frozen_gemini["profiles"]["primary"]["enabled"] = True
+    (folder / "runtime/.local/gemini-credential-profiles.json").write_text(
+        json.dumps(frozen_gemini)
+    )
+    with pytest.raises(ValueError, match="enabled Gemini"):
+        runner._resume_source(
+            tmp_path, folder, request, "offline_test", model_limit=None,
+            token_limit=30_000, retrieval_limit=0, deadline_seconds=5,
+            accounting_only=False, until_complete=False,
+        )
+
+
+@pytest.mark.parametrize("other_provider_actor", ["agent-baxt", "agent-neat"])
+def test_groq_only_private_runner_rejects_unbudgeted_provider_actor(
+    tmp_path, monkeypatch, other_provider_actor,
+):
+    project(tmp_path, monkeypatch)
+    output = tmp_path / ".local/search-validation/unbudgeted-provider"
+    with pytest.raises(ValueError, match="cannot budget other providers"):
+        runner.run_case(
+            tmp_path, output, execution_mode="offline_test",
+            start_request={
+                "request_id": f"synthetic-unbudgeted-{other_provider_actor}",
+                "question": "Review a synthetic note.",
+                "agent_ids": ["agent-synthesis", other_provider_actor],
+                "actor_routes": True, "credential_profile": "primary",
+            },
+            model_limit=None, token_limit=30_000, retrieval_limit=0,
+            deadline_seconds=5,
+        )
+    assert not output.exists()
+
+
+def test_later_phase_pre_http_no_effect_resumes_without_replaying_prior_response(
+    tmp_path, monkeypatch,
+):
+    project(tmp_path, monkeypatch)
+    start_request = {
+        "request_id": "synthetic-later-guard-no-effect",
+        "question": "Summarize the supplied synthetic note after inspecting it.",
+        "evidence_text": "The synthetic note reports a bounded observation.",
+        "agent_ids": ["agent-synthesis"], "credential_profile": "primary",
+    }
+    seen = []
+
+    def first_http(_handler, _class, outgoing, **_kwargs):
+        seen.append(hashlib.sha256(outgoing.data).hexdigest())
+        time.sleep(1.1)
+        return response(outgoing, json.dumps(tool(
+            "request_capability", {"tool_id": "read_source_window"}, 1,
+        ).payload).encode())
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", first_http)
+    first = tmp_path / ".local/search-validation/prior-http"
+    initial = runner.run_case(
+        tmp_path, first, execution_mode="offline_test", start_request=start_request,
+        model_limit=3, token_limit=30_000, retrieval_limit=0, deadline_seconds=1,
+    )
+    assert initial["outcome"] == "observation_window_ended"
+    assert initial["model_attempts"] == len(seen) == 1
+
+    def guard(_outgoing):
+        raise AssertionError("private controller packet preference")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("HTTP opener entered in guarded phase")
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", forbidden)
+    second = tmp_path / ".local/search-validation/later-no-effect"
+    stopped = runner.run_case(
+        tmp_path, second, execution_mode="offline_test", start_request=start_request,
+        resume_case=first, model_limit=3, token_limit=30_000, retrieval_limit=0,
+        deadline_seconds=1, pre_http_guard=guard,
+    )
+    assert stopped["outcome"] == "pre_http_no_effect"
+    assert stopped["model_attempts"] == 1
+    assert stopped["cumulative_accounting"]["unknown_model_reservations"] == 0
+    assert load_run_report(second, kind="natural_agent")["counts"]["model_http_attempts"] == 1
+
+    fresh = []
+
+    def final_http(_handler, _class, outgoing, **_kwargs):
+        fresh.append(hashlib.sha256(outgoing.data).hexdigest())
+        return response(outgoing, json.dumps(answer(
+            "The synthetic note reports a bounded observation.", 2,
+        ).payload).encode())
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", final_http)
+    third = tmp_path / ".local/search-validation/later-no-effect-resume"
+    completed = runner.run_case(
+        tmp_path, third, execution_mode="offline_test", start_request=start_request,
+        resume_case=second, model_limit=3, token_limit=30_000, retrieval_limit=0,
+        deadline_seconds=1,
+    )
+    assert completed["outcome"] == "completed"
+    assert completed["model_attempts"] == 2
+    assert len(fresh) == 1 and fresh[0] != seen[0]
+    assert completed["cumulative_accounting"]["unknown_model_reservations"] == 0
+    assert load_run_report(third, kind="natural_agent")["counts"]["model_http_attempts"] == 2
+
+
 def test_token_only_cli_preview_keeps_finite_budget_and_rejects_conflicting_modes(
     tmp_path, monkeypatch, capsys,
 ):
@@ -1014,7 +1336,7 @@ def test_full_catalog_web_source_and_budget_boundary(tmp_path, monkeypatch, limi
         if step == 1:
             assert runner.QUESTION in json.dumps(packet)
             instructions = packet["messages"][0]["content"]
-            assert "Quick web lookup" in instructions and "Research web search" in instructions
+            assert 'mode="quick"' in instructions and 'mode="research"' in instructions
             assert "browser_search" in instructions and "search_scholarly" in instructions
             assert "review-criteria" not in json.dumps(packet)
             result = tool("request_capability", {"tool_id": "search_web"}, step)

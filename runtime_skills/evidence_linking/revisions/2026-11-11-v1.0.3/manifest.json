@@ -1,0 +1,44 @@
+{
+  "example": {
+    "path": "runtime_skills/evidence_linking/example.json",
+    "sha256": "ed29ff5f0a96fba2394125127b7e1f9b871956c41be155a2cf706ed770dea282"
+  },
+  "failure_handling": "A missing source, locator or capability gives a scoped error. Preserve unrelated evidence and ask for a targeted repair.",
+  "helper": {
+    "dependencies": [
+      "pydantic==2.13.5"
+    ],
+    "durable_state_access": "none",
+    "function": "prepare_claim_link",
+    "helper_version": "1.0.0",
+    "license": "Project-owned; redistribution terms pending repository LICENSE",
+    "local_changes": "Initial project-owned implementation",
+    "module": "ora.skills.evidence_links",
+    "origin_type": "project_owned",
+    "path": "src/ora/skills/evidence_links.py",
+    "sha256": "e0e9541f9691468dba0346a28a8aaef1bf965f73dcf894f679d26529949f4e27",
+    "side_effects": "none",
+    "upstream_commit": null,
+    "upstream_url": null
+  },
+  "input_contract": "ora.contracts.models.EvidencePacket",
+  "instruction_variants": {
+    "concise": {
+      "path": "runtime_skills/evidence_linking/CONCISE.md",
+      "sha256": "e9af1341754ff1c3088194e53b81270b458153ef63f93d842cb8e786f3c750af"
+    },
+    "rich": {
+      "path": "runtime_skills/evidence_linking/RICH.md",
+      "sha256": "7f780eb836b89c9eb56a64021b8b7288a3692d12524e81b54a22f981c6a01c89"
+    }
+  },
+  "output_contract": "project-owned internal candidate record; not a wire schema",
+  "purpose": "Link a narrow claim to a versioned, locatable source copy without treating citation presence as semantic proof.",
+  "required_capabilities": [
+    "source_read_by_id"
+  ],
+  "schema": "ora.runtime_skill.v1",
+  "skill_id": "evidence-linking",
+  "trigger": "Use when a synthesis or critique claim needs source support, challenge or context.",
+  "version": "1.0.3"
+}

@@ -994,9 +994,11 @@ def test_legacy_host_rejects_backup_before_saving_or_calling(tmp_path, followup)
         host.close()
 
 
-@pytest.mark.parametrize("choices", [{}, {
-    "agent-synthesis": {"model": "qwen/qwen3.8-27b"},
-}])
+@pytest.mark.parametrize("choices", [
+    {"agent_models": {}},
+    {"agent_models": {"agent-synthesis": {"model": "qwen/qwen3.8-27b"}}},
+    {"actor_routes": True},
+])
 def test_legacy_host_rejects_model_choices_before_saving_or_calling(tmp_path, choices):
     provider = FakeProvider()
     host = ResearchHost(ROOT, tmp_path, provider)
@@ -1004,7 +1006,7 @@ def test_legacy_host_rejects_model_choices_before_saving_or_calling(tmp_path, ch
         request = LiveStartRequest(
             request_id="model-choice-fixture", question="Inspect the fixture",
             agent_ids=["agent-synthesis"], evidence_text="Fixture text",
-            agent_models=choices,
+            **choices,
         )
         with pytest.raises(LiveError, match="Agent model choices"):
             host.start(request)

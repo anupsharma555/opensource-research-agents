@@ -15,6 +15,12 @@ _ITPM = re.compile(
     rf"\s*,\s*Requested\s+({_COUNT_TEXT})(?=[,.\s]|$)",
     re.IGNORECASE,
 )
+_COMBINED_TPM_413 = re.compile(
+    r"\bon tokens per minute\s*\(TPM\)\s*:\s*"
+    rf"Limit\s+({_COUNT_TEXT})(?:\s*,\s*Used\s+({_COUNT_TEXT}))?"
+    rf"\s*,\s*Requested\s+({_COUNT_TEXT})(?=[,.\s]|$)",
+    re.IGNORECASE,
+)
 _MAX_PROVIDER_COUNT = 1_000_000_000
 
 
@@ -53,6 +59,35 @@ def input_limit_observation(
             or match.group(2) and used is None):
         return None
     return {"scope": "input_tokens_per_minute", "limit_tokens": limit,
+            "used_tokens": used, "requested_tokens": requested}
+
+
+def combined_limit_observation(
+    http_status: object, provider_error: object, model: str,
+) -> dict | None:
+    """Read one exact model-matched TPM 413 without retaining account text."""
+    if (http_status != 413 or type(provider_error) is not dict
+            or provider_error.get("type") != "tokens"
+            or provider_error.get("code") != "rate_limit_exceeded"
+            or not isinstance(model, str) or not model):
+        return None
+    message = provider_error.get("message")
+    prefix = f"Request too large for model `{model}`"
+    if (not isinstance(message, str) or len(message) > 2048
+            or not message.startswith(prefix)
+            or message.count(f"model `{model}`") != 1
+            or message.lower().count("on tokens per minute (tpm)") != 1):
+        return None
+    match = _COMBINED_TPM_413.search(message)
+    if match is None or _COMBINED_TPM_413.search(message, match.end()) is not None:
+        return None
+    limit = _provider_count(match.group(1), positive=True)
+    used = _provider_count(match.group(2), positive=False) if match.group(2) else None
+    requested = _provider_count(match.group(3), positive=True)
+    if (limit is None or requested is None or requested <= limit
+            or match.group(2) and used is None):
+        return None
+    return {"scope": "combined_tokens_per_minute", "limit_tokens": limit,
             "used_tokens": used, "requested_tokens": requested}
 
 

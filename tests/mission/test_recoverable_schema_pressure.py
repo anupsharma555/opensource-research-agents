@@ -54,8 +54,10 @@ def test_lean_source_index_keeps_selected_peer_and_exact_read_review_routes(
         names = set(exposed)
         assert {
             "peer_request", "request_capability", "read_source_window",
-            "read_source_inventory", "read_context_record", "review_peer_answer",
+            "read_context_record", "review_peer_answer",
         } <= names
+        assert "read_source_inventory" not in names
+        assert "read_source_inventory" in config["body"]["permitted_tools"]
         assert not {"publish_result", "select_working_sources",
                     "release_capability"} & names
         assert {"publish_result", "select_working_sources",

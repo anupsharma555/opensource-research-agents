@@ -8,6 +8,7 @@ import ora.models.session as session_module
 from ora.contracts.models import LiveFollowupRequest, LiveStartRequest
 from ora.mission import MissionService
 from ora.models import GroqSelectedAdapter
+from ora.models.router import SelectedModelAdapter
 from tests.mission.test_cross_run_provider_limits import _project
 from tests.mission.test_service import answer, drain
 
@@ -20,10 +21,12 @@ def _adapter(monkeypatch, observed_limit, packets, *, header_calls=(1,)):
                             if len(packets) in header_calls else {})
         return response
 
-    monkeypatch.setattr(
-        session_module, "GroqSelectedAdapter",
-        lambda root: GroqSelectedAdapter(root, transport=transport),
-    )
+    def selected_adapter(root):
+        adapter = SelectedModelAdapter(root)
+        adapter.groq = GroqSelectedAdapter(root, transport=transport)
+        return adapter
+
+    monkeypatch.setattr(session_module, "SelectedModelAdapter", selected_adapter)
 
 
 def _complete_one(host, request_id):

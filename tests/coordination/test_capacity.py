@@ -661,6 +661,39 @@ def test_observed_token_limit_still_bounds_shared_admission_after_reset(tmp_path
     assert make(tmp_path, clock, model=2).admit("two", "model")["operation_id"] == "second"
 
 
+def test_newer_higher_provider_limit_releases_queued_turn_across_restart(tmp_path):
+    clock = Clock()
+    scheduler = make(tmp_path, clock)
+    queue(scheduler, "first", tokens=7000)
+    admitted = scheduler.admit("one", "model")
+    scheduler.dispatched("first", "one", admitted["generation"])
+    scheduler.settle("first", "one", admitted["generation"],
+                     used_tokens=7000, outcome="completed")
+    scope = "provider/model/account"
+    scheduler.observe_rate_headers(
+        scope,
+        {"x-ratelimit-limit-tokens": "8000",
+         "x-ratelimit-remaining-tokens": "1000",
+         "x-ratelimit-reset-tokens": "60s"},
+        source_operation_id="first", observation_id="current-tier",
+        observed_at=clock(),
+    )
+    queue(scheduler, "next", tokens=9000)
+    assert scheduler.admit("two", "model") is None
+    scheduler.observe_rate_headers(
+        scope,
+        {"x-ratelimit-limit-tokens": "16000",
+         "x-ratelimit-remaining-tokens": "9000",
+         "x-ratelimit-reset-tokens": "60s"},
+        source_operation_id="first", observation_id="verified-higher-tier",
+        observed_at=clock(),
+    )
+    restarted = make(tmp_path, clock)
+    assert restarted.admit("two", "model")["operation_id"] == "next"
+    assert restarted.get("first")["attempts"][0]["charged_tokens"] == 7000
+    assert restarted.store.get("capacity_quota", scope)["body"]["observed_token_limit"] == 16000
+
+
 def test_fresh_observed_token_limit_uses_new_receipt_identity(tmp_path):
     clock = Clock()
     scheduler = make(tmp_path, clock)

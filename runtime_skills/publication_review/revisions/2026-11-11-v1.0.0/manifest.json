@@ -1,0 +1,26 @@
+{
+  "schema": "ora.runtime_skill.v1",
+  "skill_id": "publication-review",
+  "version": "1.0.0",
+  "instruction_only": true,
+  "purpose": "Save a candidate report with exact checked passages for optional model-led claim review before publication.",
+  "trigger": "Use when a consequential draft needs a source-grounded final check, especially after conflicting evidence or uncertain comparisons; direct publication remains available.",
+  "input_contract": "Task-owned draft title, text, checked source/span citations, limitations, optional challenge passages, and current host task/source permissions; the attached tool owns its exact schema.",
+  "output_contract": "Private versioned draft and exact permitted passage review packet; no accepted report, scientific certification, or scope disposition.",
+  "failure_handling": "A stale task, restricted source, invalid passage or oversized packet gives a scoped repair; keep supported partial work and use existing reader, publication or deferral tools.",
+  "required_capabilities": [],
+  "instruction_variants": {
+    "concise": {
+      "path": "runtime_skills/publication_review/CONCISE.md",
+      "sha256": "fcbf3f4499e6930da257692c422588558ecc7136df88cf82ec0a86a1a08fbcc6"
+    },
+    "rich": {
+      "path": "runtime_skills/publication_review/RICH.md",
+      "sha256": "d2026c7f7c8cf6fdc547a31f1694878bddee9d91a5b78dc13966cfc75d36c585"
+    }
+  },
+  "example": {
+    "path": "runtime_skills/publication_review/example.json",
+    "sha256": "f8225253be36863db0cf3459592f1e22e10faf7e50545ba762ba3edb5a3b058e"
+  }
+}

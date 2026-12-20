@@ -13,7 +13,7 @@ from ora.mission import service as service_module
 from ora.models.token_estimate import TOKENIZER_BASIS, estimate_request_tokens
 from ora.state.store import canonical
 from tests.mission.test_requested_window_recovery import _two_copy_read
-from tests.mission.test_service import service, tool
+from tests.mission.test_service import serialized_source_packets, service, tool
 from tests.mission.test_source_rich_preparation import _three_source_host
 
 
@@ -123,7 +123,7 @@ def test_stale_source_free_intent_is_fenced_only_before_dispatch(
         original_plan = service_module.plan_source_turn
         monkeypatch.setattr(service_module, "plan_source_turn", lambda store, pointer, **_:
                             original_plan(store, pointer, source_input_allowance_tokens=1))
-        assert host._schedule_model(control)
+        assert host._schedule_model(control, force_soft_recovery=True)
         pending = host._control(run.run_id, "agent-synthesis")
         old_ref = pending["body"]["call_ref"]
         old_intent = host.store.get("model_request_intent", f"model-intent:{old_ref['id']}:1")
@@ -173,7 +173,7 @@ def test_stale_source_free_intent_is_fenced_only_before_dispatch(
         assert next_intent is not None
         assert next_intent["body"]["source_decisions"]
         next_body = json.loads(host.store.read_blob(next_intent["body"]["blob"]["sha256"]))
-        assert "source_packets" in json.dumps(next_body["messages"])
+        assert serialized_source_packets(next_body)
         next_budget = host.store.get("mission_call_budget", successor["id"])["body"]
         assert next_budget["prior_completion_reservation"] == prior_completion
         assert next_budget["prior_completion_response_ref"] == control["body"]["response_ref"]

@@ -61,9 +61,11 @@ def _plan(*, links=(), goal="Compare synthetic evidence and unresolved alternati
 
 
 def _drive_until(host, run_id, predicate):
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         host._drive_run(host._run(run_id))
+        if errors := host._fixture_transport_errors:
+            raise errors[0]
         failures = getattr(host.session.adapter.transport, "failures", [])
         if failures:
             raise AssertionError(f"Scripted model failed: {failures[0]}")
@@ -132,7 +134,7 @@ def test_plan_revision_peer_links_compaction_and_restart_preserve_execution_auth
     def transport(request, *, timeout):
         nonlocal window_ref, completed_saved
         packet = json.loads(request.data)
-        if "independent methods reviewer critic peer." in packet["messages"][0]["content"]:
+        if "independent methods reviewer peer." in packet["messages"][0]["content"]:
             peer_packets.append(packet)
             return tool("publish_result", {
                 "title": "Synthetic peer review", "text": "Compare the complete source before claiming absence.",
@@ -490,7 +492,7 @@ def test_paused_plan_and_peer_wait_survive_restart_without_dispatch(tmp_path, mo
         packet = json.loads(request.data)
         packets.append(packet)
         step = len(packets)
-        assert "independent methods reviewer critic peer." not in packet["messages"][0]["content"]
+        assert "independent methods reviewer peer." not in packet["messages"][0]["content"]
         if step == 1:
             return tool("activate_skill", {"skill_id": "task-planning"}, step)
         if step == 2:

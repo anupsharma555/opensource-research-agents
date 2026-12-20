@@ -14,6 +14,7 @@ from typing import Any, Callable
 from ora.coordination.board import ref
 from ora.coordination.executor import ConcurrentExecutor
 from ora.models import ModelSession
+from ora.models.openrouter_profiles import OPENROUTER_ENDPOINT, OPENROUTER_MODEL
 from ora.state import StateConflict, StateError, StateStore
 from ora.state.store import Transaction, canonical
 
@@ -213,8 +214,31 @@ class ModelRecovery:
         request = prepared.request.body
         tools = request.get("tools")
         config = _exact(self.store, spec.configuration_ref, "agent_configuration")
+        provider = config["body"].get("provider")
+        native = request.get("native_request")
+        openrouter_local_only = bool(
+            provider == "openrouter"
+            and config["body"].get("endpoint") == OPENROUTER_ENDPOINT
+            and request.get("model") == OPENROUTER_MODEL
+            and request.get("provider") == "openrouter"
+            and set(request) - _REQUEST_FIELDS == {"provider", "native_request"}
+            and isinstance(native, dict)
+            and set(native) == {
+                "model", "messages", "reasoning", "max_tokens", "stream",
+                "provider", "tools", "tool_choice", "parallel_tool_calls",
+            }
+            and native.get("model") == request.get("model")
+            and native.get("messages") == request.get("messages")
+            and native.get("reasoning") == {"effort": "medium"}
+            and native.get("max_tokens") == request.get("max_completion_tokens")
+            and native.get("stream") is False
+            and native.get("provider") == {"ignore": ["groq"]}
+            and native.get("tools") == tools
+            and native.get("tool_choice") == "auto"
+            and native.get("parallel_tool_calls") is False
+        )
         if (
-            set(request) - _REQUEST_FIELDS
+            (set(request) - _REQUEST_FIELDS and not openrouter_local_only)
             or ("reasoning_format" in request and (
                 request.get("model") != "qwen/qwen3.8-27b"
                 or request["reasoning_format"] != "parsed"))
@@ -229,10 +253,11 @@ class ModelRecovery:
                 or not isinstance(item.get("function"), dict)
                 for item in tools
             )
-            or config["body"].get("provider") != "groq"
+            or provider not in {"groq", "openrouter"}
+            or provider == "openrouter" and not openrouter_local_only
             or config["body"].get("model_id") != request.get("model")
         ):
-            raise StateError("Only a saved local-function Groq model call may be superseded")
+            raise StateError("Only a saved local-function selected-model call may be superseded")
         # Local tool execution requires a saved response and a later tool work.
         # Reject inconsistent state rather than inferring that a tool was harmless.
         for item in self.executor._work(spec.mission_id):

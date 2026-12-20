@@ -12,7 +12,11 @@ permissions:
 jobs:
   portable-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -34,16 +38,23 @@ jobs:
           tesseract --list-langs | python -c "import sys; assert 'eng' in sys.stdin.read().splitlines()"
           dpkg-query -W poppler-utils tesseract-ocr tesseract-ocr-eng
       - name: Install the committed dependency set
-        run: scripts/dev setup --observability
+        run: scripts/dev setup --observability --mcp
       - name: Verify offline contracts, skills, behavior and React
         env:
-          PYTEST_ADDOPTS: "-x --tb=short"
+          PYTHONHASHSEED: "0"
+          PYTEST_ADDOPTS: >-
+            --tb=short -p scripts.pytest_shard
+            --ci-shard ${{ matrix.shard }} ${{ strategy.job-total }}
         run: scripts/dev check
       - name: Exercise the portable repository skill helper
+        if: matrix.shard == 0
         run: .venv/bin/python .agents/skills/os-check-foundation/scripts/check.py --mode smoke
       - name: Install the pinned browser and its OS prerequisites
+        if: matrix.shard == 0
         run: scripts/dev browser-install --with-deps
       - name: Verify the synthetic Atlas browser journeys
+        if: matrix.shard == 0
         run: scripts/dev browser
       - name: Review intended tracked content
+        if: matrix.shard == 0
         run: .venv/bin/python scripts/check-publication.py
