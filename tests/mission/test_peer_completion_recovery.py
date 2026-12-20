@@ -234,8 +234,10 @@ def test_invitation_and_unanswered_request_do_not_resolve_failed_peer_action(
 
     def transport(request, *, timeout):
         body = json.loads(request.data)
-        if serialized_peer_name(body) == "Mxra":
+        if "respond_invitation" in {item["function"]["name"] for item in body["tools"]}:
+            assert "You are Mxra (invited " in body["messages"][0]["content"]
             return tool("respond_invitation", {"decision": "declined"}, 90)
+        assert serialized_peer_name(body) == "Sage"
         requests.append(body)
         step = len(requests)
         if step == 1:

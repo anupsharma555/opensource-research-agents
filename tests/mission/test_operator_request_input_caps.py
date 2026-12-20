@@ -186,7 +186,7 @@ def test_unconfigured_profile_keeps_ordinary_budget_shape(tmp_path, monkeypatch)
 
 def test_cap_keeps_deferred_peer_route_or_source_free_reader(tmp_path, monkeypatch):
     for repetitions, expected_mode in ((45, "all_allowed_sources_fit"),
-                                       (90, "source_free_recovery")):
+                                       (300, "source_free_recovery")):
         host, run_id = _case(
             tmp_path / str(repetitions), monkeypatch,
             caps={QWEN_MODEL: 6800}, source_repetitions=repetitions,

@@ -14,6 +14,7 @@ import urllib.request
 import urllib.response
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -337,9 +338,15 @@ def test_later_phase_pre_http_no_effect_resumes_without_replaying_prior_response
     }
     seen = []
 
+    # Advance only the controller's clock after the first dispatch. Keep the
+    # same time budget across resumes without racing the speed of the runner.
+    deadline = 30
+    monkeypatch.setattr(runner, "time", SimpleNamespace(
+        time=lambda: time.time() + (deadline + 1 if seen else 0), sleep=time.sleep,
+    ))
+
     def first_http(_handler, _class, outgoing, **_kwargs):
         seen.append(hashlib.sha256(outgoing.data).hexdigest())
-        time.sleep(1.1)
         return response(outgoing, json.dumps(tool(
             "request_capability", {"tool_id": "read_source_window"}, 1,
         ).payload).encode())
@@ -348,7 +355,7 @@ def test_later_phase_pre_http_no_effect_resumes_without_replaying_prior_response
     first = tmp_path / ".local/search-validation/prior-http"
     initial = runner.run_case(
         tmp_path, first, execution_mode="offline_test", start_request=start_request,
-        model_limit=3, token_limit=30_000, retrieval_limit=0, deadline_seconds=1,
+        model_limit=3, token_limit=30_000, retrieval_limit=0, deadline_seconds=deadline,
     )
     assert initial["outcome"] == "observation_window_ended"
     assert initial["model_attempts"] == len(seen) == 1
@@ -364,7 +371,7 @@ def test_later_phase_pre_http_no_effect_resumes_without_replaying_prior_response
     stopped = runner.run_case(
         tmp_path, second, execution_mode="offline_test", start_request=start_request,
         resume_case=first, model_limit=3, token_limit=30_000, retrieval_limit=0,
-        deadline_seconds=1, pre_http_guard=guard,
+        deadline_seconds=deadline, pre_http_guard=guard,
     )
     assert stopped["outcome"] == "pre_http_no_effect"
     assert stopped["model_attempts"] == 1
@@ -384,7 +391,7 @@ def test_later_phase_pre_http_no_effect_resumes_without_replaying_prior_response
     completed = runner.run_case(
         tmp_path, third, execution_mode="offline_test", start_request=start_request,
         resume_case=second, model_limit=3, token_limit=30_000, retrieval_limit=0,
-        deadline_seconds=1,
+        deadline_seconds=deadline,
     )
     assert completed["outcome"] == "completed"
     assert completed["model_attempts"] == 2

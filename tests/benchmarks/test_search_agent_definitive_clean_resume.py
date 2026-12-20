@@ -18,15 +18,12 @@ from tests.mission.test_service import tool
 
 
 def _clean_after_400(tmp_path, monkeypatch):
+    state_init = StateStore.__init__
     first, request = _chain(tmp_path, monkeypatch)
     sent = []
-    first_sent_at = []
 
     def next_http(_handler, _class, outgoing, **_kwargs):
         sent.append(outgoing.data)
-        if not first_sent_at:
-            first_sent_at.append(time.monotonic())
-        time.sleep(.15)
         return response(outgoing, json.dumps(tool(
             "discover_capabilities", {}, 2,
         ).payload).encode())
@@ -36,11 +33,16 @@ def _clean_after_400(tmp_path, monkeypatch):
     second = tmp_path / ".local/search-validation/synthetic-400-then-clean"
     with monkeypatch.context() as clock:
         clock.setattr(time, "time", lambda: real_time() + 120)
+
+        # The chain normally binds store leases to the controller clock.
+        # Ending the observation window must not expire in-flight peer work.
+        def store_init(self, *args, **kwargs):
+            kwargs.setdefault("clock", time.time)
+            return state_init(self, *args, **kwargs)
+
+        clock.setattr(StateStore, "__init__", store_init)
         clock.setattr(runner, "time", SimpleNamespace(
-            time=lambda: real_time() + (
-                2120 if first_sent_at
-                and time.monotonic() - first_sent_at[0] >= 1 else 120
-            ),
+            time=lambda: real_time() + (2120 if len(sent) >= 2 else 120),
             sleep=time.sleep,
         ))
         result = runner.run_case(
@@ -50,7 +52,7 @@ def _clean_after_400(tmp_path, monkeypatch):
         )
     assert result["outcome"] == "observation_window_ended", result
     assert result["dispatch_drain_status"] == "settled"
-    assert sent
+    assert len(sent) == 2
     return first, second, request
 
 
@@ -84,6 +86,7 @@ def test_historical_definitive_400_rejects_unsafe_clean_reopen(
     tmp_path, monkeypatch, tamper,
 ):
     _first, second, request = _clean_after_400(tmp_path, monkeypatch)
+    assert _resume(tmp_path, second, request)["source_boundary"] == "clean_observation_stop"
     changed = tmp_path / ".local/search-validation" / f"synthetic-400-{tamper}"
     shutil.copytree(second, changed, symlinks=True)
     store = StateStore(changed / "state")
