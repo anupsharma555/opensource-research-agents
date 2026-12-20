@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ora.mission import MissionService
 from ora.state import StateStore
 from tests.benchmarks.test_search_agent_definitive_rejection_multi_resume import _chain
 from tests.benchmarks.test_search_agent_runner import response, runner
@@ -18,9 +19,9 @@ from tests.mission.test_service import tool
 
 
 def _clean_after_400(tmp_path, monkeypatch):
-    state_init = StateStore.__init__
     first, request = _chain(tmp_path, monkeypatch)
     sent = []
+    settled = False
 
     def next_http(_handler, _class, outgoing, **_kwargs):
         sent.append(outgoing.data)
@@ -34,15 +35,21 @@ def _clean_after_400(tmp_path, monkeypatch):
     with monkeypatch.context() as clock:
         clock.setattr(time, "time", lambda: real_time() + 120)
 
-        # The chain normally binds store leases to the controller clock.
-        # Ending the observation window must not expire in-flight peer work.
-        def store_init(self, *args, **kwargs):
-            kwargs.setdefault("clock", time.time)
-            return state_init(self, *args, **kwargs)
+        # The chain prepares both peers before resuming. Finish that batch
+        # before advancing the shared clock so no lease expires mid-callback.
+        start = MissionService.start
 
-        clock.setattr(StateStore, "__init__", store_init)
+        def resume_and_settle(host, start_request):
+            nonlocal settled
+            receipt = start(host, start_request)
+            host._drive_run(host._run(receipt.run_id))
+            settled = host.dispatch.drain_active(timeout=30)
+            assert settled
+            return receipt
+
+        clock.setattr(MissionService, "start", resume_and_settle)
         clock.setattr(runner, "time", SimpleNamespace(
-            time=lambda: real_time() + (2120 if len(sent) >= 2 else 120),
+            time=lambda: real_time() + (2120 if settled else 120),
             sleep=time.sleep,
         ))
         result = runner.run_case(

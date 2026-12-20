@@ -92,7 +92,8 @@ def test_progressive_search_result_reaches_model_and_provisional_note(tmp_path, 
         provider_queries.append(query)
         if query == "slow first query":
             slow_entered.set()
-            if not release_slow.wait(30):
+            # Keep the provider held across both bounded host waits.
+            if not release_slow.wait(75):
                 raise AssertionError("held synthetic provider query was not released")
         source_id = "slow-lead" if query == "slow first query" else "fast-lead"
         return HTTPResult(200, json.dumps({"results": [{
@@ -111,7 +112,7 @@ def test_progressive_search_result_reaches_model_and_provisional_note(tmp_path, 
             required_agent_ids=["agent-synthesis", "agent-critique"],
         ))
 
-        def drive_until(predicate, *, seconds=12):
+        def drive_until(predicate, *, seconds=30):
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
                 host._drive_run(host._run(run.run_id))

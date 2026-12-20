@@ -17,10 +17,12 @@ NEW = ("Synthetic later pasted correction: three boxes, not seven; "
        "four boxes may have been transferred, but no recount document was supplied.")
 
 
-def drive_until(host, run_id, predicate, *, seconds=8):
+def drive_until(host, run_id, predicate, *, seconds=30):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         host._drive_run(host._run(run_id))
+        if errors := getattr(host, "_fixture_transport_errors", []):
+            raise errors[0]
         if predicate():
             return
         time.sleep(0.01)

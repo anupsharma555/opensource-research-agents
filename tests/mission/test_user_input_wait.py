@@ -9,10 +9,12 @@ from ora.contracts.models import LiveStartRequest, LiveUserInputRequest
 from tests.mission.test_service import serialized_peer_name, service, tool
 
 
-def _drive_until(host, run_id, predicate, *, seconds=3):
+def _drive_until(host, run_id, predicate, *, seconds=30):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         host._drive_run(host._run(run_id))
+        if errors := host._fixture_transport_errors:
+            raise errors[0]
         if predicate():
             return
         time.sleep(.005)

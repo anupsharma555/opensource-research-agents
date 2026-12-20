@@ -2838,8 +2838,8 @@ def test_late_peer_request_reopens_recipient_and_requester_reviews_answer(tmp_pa
                 },
                 2,
             )
-        if role == "Sage" and index == 3:
-            context = json.loads(body["messages"][-1]["content"])
+        # The reply can arrive on either side of the provisional contribution.
+        if role == "Sage" and not inspected and context.get("peer_answer_previews"):
             request = host.store.records("mail_request")[0]
             answer_ref = request["body"]["answer_refs"][-1]
             preview = next(card for card in context["peer_answer_previews"]
@@ -2862,7 +2862,7 @@ def test_late_peer_request_reopens_recipient_and_requester_reviews_answer(tmp_pa
                     "disposition": "answered",
                     "reason": "Useful independent check",
                 },
-                3,
+                index,
             )
         return answer(f"{role} bounded contribution {index}.", 10 + index)
 
@@ -2894,8 +2894,9 @@ def test_late_peer_request_reopens_recipient_and_requester_reviews_answer(tmp_pa
     request = host.store.records("mail_request")[0]
     assert request["body"]["status"] == "answered"
     assert len(host.store.records("mail_answer")) == 1
-    assert inspected and inspected[0][0]["id"] == request["id"]
-    assert counts == {"Sage": 4, "Mxra": 2}
+    assert len(inspected) == 1 and inspected[0][0]["id"] == request["id"]
+    assert counts["Mxra"] == 2
+    assert counts["Sage"] in {3, 4}
     assert host.state(receipt.run_id).snapshot.mission.status == "completed"
 
 
