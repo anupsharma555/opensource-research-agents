@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   portable-checks:
-    runs-on: ubuntu-latest
+    # setup-python provides the pinned Python 3.12.12 on Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
