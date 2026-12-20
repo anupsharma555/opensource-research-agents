@@ -23,6 +23,23 @@ class MailError(StateError):
     """One message or request needs a scoped repair."""
 
 
+def can_cover_peer_request(original: dict, repeat: dict) -> bool:
+    """Check request identity and lifecycle; the recipient judges scientific overlap."""
+    prior, current = original["body"], repeat["body"]
+    prior_task, current_task = prior.get("cause_ref") or {}, current.get("cause_ref") or {}
+    prior_time, repeat_time = prior.get("created_at"), current.get("created_at")
+    return (
+        original["kind"] == repeat["kind"] == "mail_request" and original["id"] != repeat["id"]
+        and isinstance(prior_time, str) and isinstance(repeat_time, str) and prior_time < repeat_time
+        and all(prior.get(key) == current.get(key) for key in ("mission_id", "requester_id", "recipient_id"))
+        and prior_task.get("kind") == current_task.get("kind") == "board_proposal"
+        and bool(prior_task.get("id")) and prior_task["id"] == current_task.get("id")
+        and prior.get("status") in {
+            "unanswered", "partly_answered", "awaiting_review", "partial_awaiting_review", "answered",
+        }
+    )
+
+
 class PeerMailbox:
     """StateStore-backed messages and request outcomes for registered peers."""
 
@@ -346,9 +363,10 @@ class PeerMailbox:
         availability_ref: dict | None = None,
         expected_request_version: int | None = None,
         expected_answer_version: int | None = None,
+        require_delivered_input: Callable[[Transaction, dict, dict], None] | None = None,
     ) -> dict:
         request = {key: value for key, value in locals().items()
-                   if key != "self" and (key not in {
+                   if key not in {"self", "require_delivered_input"} and (key not in {
                        "expected_request_version", "expected_answer_version"
                    } or value is not None)}
 
@@ -401,6 +419,8 @@ class PeerMailbox:
                     raise MailError("Replacement review lacks independent lineage")
             if reviewer_id == answer["body"]["responder_id"]:
                 raise MailError("Responder cannot assess its own answer")
+            if require_delivered_input is not None:
+                require_delivered_input(tx, pending, answer)
             body = {**pending["body"], "status": disposition,
                     "accepted_answer_ref": ref(answer) if disposition == "answered" else None,
                     "reviewer_id": reviewer_id,
@@ -424,10 +444,11 @@ class PeerMailbox:
 
     def decline(self, operation_id: str, *, mission_id: str, request_id: str,
                 recipient_id: str, reason: str, expected_version: int | None = None,
-                producer_response_ref: dict | None = None) -> dict:
+                producer_response_ref: dict | None = None,
+                covered_by_request_ref: dict | None = None) -> dict:
         request = {key: value for key, value in locals().items()
                    if key != "self" and (key not in {
-                       "expected_version", "producer_response_ref"
+                       "expected_version", "producer_response_ref", "covered_by_request_ref",
                    } or value is not None)}
 
         def action(tx: Transaction) -> dict:
@@ -444,6 +465,17 @@ class PeerMailbox:
                     raise MailError("Request has an answer awaiting review or a final disposition")
             if old["body"]["recipient_id"] != recipient_id or old["body"]["status"] in {"answered", "declined", "replaced", "cancelled", "recipient_unavailable_due_branch_cancel"}:
                 raise MailError("Recipient or request state is invalid")
+            original = None
+            if covered_by_request_ref is not None:
+                if expected_version is None:
+                    raise MailError("A linked decline requires the exact repeat request version")
+                original = require_ref(tx, mission_id, covered_by_request_ref)
+                if original["kind"] != "mail_request":
+                    raise MailError("A linked decline needs an exact original peer request")
+                if tx.get("mail_request", original["id"]) != original:
+                    raise StateConflict("The original peer request changed before the link was saved")
+                if not can_cover_peer_request(original, old):
+                    raise MailError("Choose an earlier usable request for this requester, recipient and task")
             producer = None
             if producer_response_ref is not None:
                 producer = require_ref(tx, mission_id, producer_response_ref)
@@ -475,22 +507,27 @@ class PeerMailbox:
                             "request_id": request_id,
                             "request_version": expected_version,
                             "reason": reason,
+                            **({"covered_by_request_ref": ref(original)} if original else {}),
                         }):
                     raise MailError("Decline reason differs from the saved model tool call")
             identifier(reason)
             saved = tx.put("mail_request", request_id,
                            {**old["body"], "status": "declined", "reason": reason,
                             "resolved_at": self.store.now(),
+                            **({"covered_by_request_ref": ref(original)} if original else {}),
                             **({"reason_producer_response_ref": ref(producer)}
                                if producer is not None else {})},
                            expected_version=old["version"])
             tx.link(saved, old, "derived_from")
+            if original is not None:
+                tx.link(saved, original, "depends_on")
             if producer is not None:
                 tx.link(saved, producer, "input")
             tx.emit(mission_id, "peer_request_declined", {"request_ref": ref(saved),
                     "recipient_ids": [old["body"]["requester_id"]],
                     "subjects": self._request_subjects(tx, old)})
-            return {"request_ref": ref(saved)}
+            return {"request_ref": ref(saved),
+                    **({"covered_by_request_ref": ref(original)} if original else {})}
 
         return self._run(operation_id, mission_id, request, action)
 
@@ -573,6 +610,132 @@ class PeerMailbox:
                 "answer_seconds": elapsed(body["answered_at"]),
                 "resolution_seconds": elapsed(body["resolved_at"]),
                 "waiting_seconds": elapsed(body["resolved_at"] or now)}
+
+    def task_work_status(self, control: dict, *,
+                         answer_delivery: dict[str, dict] | None = None) -> dict:
+        """Project outgoing peer work from saved heads, without storing a new status.
+
+        ``answer_delivery`` is a current-input observation supplied by the
+        context builder. Saved answer records alone cannot establish that the
+        model has read their report, so the default is always unread.
+        """
+        body = control["body"]
+        scope = {key: body[key] for key in ("mission_id", "run_id", "actor_id", "task_id")}
+        current_control = self.store.get("mission_task_control", control["id"])
+        active = (current_control is not None and ref(current_control) == ref(control)
+                  and body.get("phase") not in {"done", "deferred", "cancelled"}
+                  and body.get("scope_status") not in {"deferred", "cancelled"})
+        requests = []
+        controls = self._records("mission_task_control") if active else []
+        for request in self._records("mail_request"):
+            item = request["body"]
+            cause = item.get("cause_ref")
+            if (item.get("mission_id") != scope["mission_id"]
+                    or item.get("requester_id") != scope["actor_id"]
+                    or not isinstance(cause, dict)
+                    or cause.get("kind") != ProposalBoard.KIND
+                    or cause.get("id") != scope["task_id"]):
+                continue
+            state = item.get("status")
+            card = {"request_ref": ref(request), "request_state": state,
+                    "recipient_id": item.get("recipient_id")}
+            answers = []
+            for pointer in item.get("answer_refs", []):
+                answer = self.store.get(**pointer) if isinstance(pointer, dict) else None
+                if (answer is None or answer["kind"] != "mail_answer"
+                        or answer["body"].get("mission_id") != scope["mission_id"]
+                        or answer["body"].get("request_id") != request["id"]):
+                    continue
+                current = self.store.get("mail_answer", answer["id"])
+                if current is None or ref(current) != pointer:
+                    continue
+                observed = (answer_delivery or {}).get(answer["id"], {})
+                visibility = observed.get("visibility", "unread_in_input")
+                if visibility not in {
+                    "unread_in_input", "partial_in_input", "complete_in_input",
+                }:
+                    visibility = "unread_in_input"
+                answer_card = {"answer_ref": pointer, "visibility": visibility,
+                               "partial_answer": answer["body"].get("partial") is True}
+                if (visibility != "complete_in_input"
+                        and isinstance(observed.get("read_request"), dict)):
+                    answer_card["read_request"] = observed["read_request"]
+                answers.append(answer_card)
+            card["answers"] = answers
+            if state == "answered" and item.get("accepted_answer_ref"):
+                card["work_state"] = "reviewed"
+                card["accepted_answer_ref"] = item["accepted_answer_ref"]
+            elif state in {"declined", "replaced", "cancelled",
+                           "recipient_unavailable_due_branch_cancel"}:
+                card["work_state"] = "disposed"
+                if state == "replaced":
+                    card["replacement_request_ref"] = item.get("replacement_request_ref")
+            elif state == "partly_answered":
+                card["work_state"] = "partial_answer_reviewed_waiting"
+            elif answers:
+                card["work_state"] = (
+                    "fully_delivered" if any(answer["visibility"] == "complete_in_input"
+                                             for answer in answers) else
+                    "partial_read" if any(answer["visibility"] == "partial_in_input"
+                                          for answer in answers) else "answer_saved"
+                )
+                if active:
+                    readable = next((answer for answer in reversed(answers)
+                                     if "read_request" in answer), None)
+                    if readable is not None:
+                        card["next_action"] = {"tool": "read_context_record",
+                                               "arguments": readable["read_request"]}
+                    elif card["work_state"] == "fully_delivered":
+                        delivered = next(answer for answer in reversed(answers)
+                                         if answer["visibility"] == "complete_in_input")
+                        card["next_action"] = {"tool": "review_peer_answer",
+                                               "request_id": request["id"],
+                                               "answer_id": delivered["answer_ref"]["id"],
+                                               "choose": ["disposition", "reason"]}
+                    else:
+                        card["next_action"] = "Read the exact answer report through current context."
+            else:
+                card["work_state"] = "pending" if state == "unanswered" else "record_needs_review"
+            if card["work_state"] in {"pending", "partial_answer_reviewed_waiting"}:
+                if active:
+                    candidates = [
+                        peer for peer in controls
+                        if peer["body"].get("mission_id") == scope["mission_id"]
+                        and peer["body"].get("run_id") == scope["run_id"]
+                        and peer["body"].get("actor_id") == item.get("recipient_id")
+                        and peer["body"].get("control_type") == "research_work"
+                        and peer["body"].get("phase") not in {"done", "deferred", "cancelled"}
+                        and peer["body"].get("scope_status") not in {"deferred", "cancelled"}
+                    ]
+                    if len(candidates) == 1:
+                        card["next_action"] = {
+                            "tool": "wait_for_dependencies", "dependency": {
+                                "kind": "peer_request", "request_id": request["id"],
+                                "request_version": request["version"],
+                                "target_control_id": candidates[0]["id"],
+                                "target_control_version": candidates[0]["version"],
+                            },
+                        }
+                        card["wake_on"] = "peer_request_change"
+                        if candidates[0]["body"].get("retry_at") is not None:
+                            card["next_wake_at"] = candidates[0]["body"]["retry_at"]
+                    else:
+                        card["next_action"] = (
+                            "Continue useful work; select an exact recipient task before waiting."
+                            if candidates else
+                            "Continue useful work; recipient task is not currently available."
+                        )
+            if not active:
+                card.pop("next_action", None)
+                card.pop("next_wake_at", None)
+                card.pop("wake_on", None)
+            requests.append(card)
+        requests.sort(key=lambda card: card["request_ref"]["id"])
+        return {"control_ref": ref(control), "scope": scope,
+                "scope_required": body.get("scope_required", True),
+                "scope_status": body.get("scope_status"),
+                "task_phase": body.get("phase"), "actionable": active,
+                "requests": requests}
 
     def pending_outbox(self, mission_id: str) -> list[dict]:
         return [item for item in self._records("mail_outbox")

@@ -34,7 +34,7 @@ from ora.contracts.models import (
 from ora.skills.registry import load_registry
 from ora.state.schema import CURRENT_VERSION as STATE_SCHEMA_VERSION
 
-from .provenance import LiveProvenance
+from .provenance import LEGACY_ROLE_SKILLS, LiveProvenance
 from .provenance_schema import CURRENT_VERSION as LIVE_PROVENANCE_VERSION
 from .provenance_schema import migrate_live_provenance
 from .provider import ConfigurationDrift, CredentialUnavailable, GroqProvider, ProviderError
@@ -248,7 +248,7 @@ class ResearchHost:
                 "manifest_sha256": hashlib.sha256(_json(skill.manifest).encode()).hexdigest(),
             }
             for skill_id, skill in registry.skills.items()
-            if skill_id != "task-planning"  # Requires the MissionService plan tools.
+            if any(skill_id in ids for ids in LEGACY_ROLE_SKILLS.values())
         }
         role_map = {
             "agent-synthesis": (
@@ -266,7 +266,7 @@ class ResearchHost:
         self.agents: list[LiveAgent] = []
         for agent_id, (name, role, role_id) in role_map.items():
             refs = [item for item in registry.roles[role_id]["skill_refs"]
-                    if item["skill_id"] != "task-planning"]
+                    if item["skill_id"] in LEGACY_ROLE_SKILLS[role_id]]
             versions = ", ".join(f"{ref['skill_id']}@{ref['version']}" for ref in refs)
             if any(
                 ref["skill_id"] not in registry.skills
@@ -475,10 +475,14 @@ class ResearchHost:
         body = request.model_dump(by_alias=True)
         # This legacy host predates optional contribution requirements. Empty
         # additions must not change the identity of an unchanged saved request.
+        if not body.get("actorRoutes"):
+            body.pop("actorRoutes", None)
         body.pop("requiredAgentIds", None)
         body.pop("credentialProfile", None)
         if body.get("agentModels") is None:
             body.pop("agentModels", None)
+        if not body.get("agentObjectives"):
+            body.pop("agentObjectives", None)
         if not request.allow_vision:
             body.pop("allowVision", None)
         return hashlib.sha256(_json(body).encode()).hexdigest()
@@ -506,7 +510,9 @@ class ResearchHost:
             raise LiveError("Vision calls need the shared mission runtime")
         if request.required_agent_ids:
             raise LiveError("Required contribution choices need the shared mission runtime")
-        if request.agent_models is not None:
+        if request.agent_objectives:
+            raise LiveError("Agent objectives need the shared mission runtime")
+        if request.actor_routes or request.agent_models is not None:
             raise LiveError("Agent model choices need the shared mission runtime")
         if request.credential_profile not in {None, "primary"}:
             raise LiveError("Backup credential selection needs the shared mission runtime")
@@ -1456,7 +1462,7 @@ class ResearchHost:
         skills = [
             self._loaded_skills[ref["skill_id"]]["instructions"]
             for ref in self._skills.roles[role_id]["skill_refs"]
-            if ref["skill_id"] != "task-planning"
+            if ref["skill_id"] in LEGACY_ROLE_SKILLS[role_id]
         ]
         source_list = [
             {

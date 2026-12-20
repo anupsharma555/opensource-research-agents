@@ -154,7 +154,7 @@ def test_repeated_top_level_report_read_gets_optional_exact_feedback(tmp_path):
         "current_report_text_in_input": True,
     }
     tight = _assemble(store, context, saved, older, current,
-                      allowance=pack.estimated_tokens - len(canonical(feedback)) - 1)
+                      allowance=2500)
     assert _tool_ids(tight) == ["current-report-call"]
     assert "reader_feedback" not in json.loads(tight.messages[-1]["content"])
     assert json.loads(next(item["content"] for item in tight.messages

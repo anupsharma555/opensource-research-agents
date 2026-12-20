@@ -105,11 +105,11 @@ TOOL_PURPOSES = {
     "decline_peer_request": "Decline one directed request addressed to this peer",
     "request_capability": "Select permitted tool for next turn",
     "subscribe": "Low-level host subscription",
-    "defer_work": "Defer exact optional proposal",
+    "defer_work": "Defer optional task by proposal ID",
     "fetch_source": "Fetch and inspect saved public hit",
     "inspect_hit": "Inspect retained saved-hit text",
     "invite_peer": "Invite role to exact open work",
-    "list_optional_work": "List optional tasks/versions",
+    "list_optional_work": "List optional control IDs/versions",
     "propose_scope_completion": "Propose requested-scope completion",
     "propose_work": "Create optional research branch",
     "publish_result": "Save report and finish peer task",
@@ -130,6 +130,8 @@ TOOL_PURPOSES = {
     "save_plan": "Create first optional task plan",
     "modify_plan": "Edit existing plan fields/steps",
     "read_plan": "Read exact plan revision/stale refs",
+    "read_system_memory": "Page reviewed cross-run lessons or read one exact current lesson",
+    "prepare_draft_review": "Save a candidate report and inspect its exact permitted passages before optional publication",
     "list_venues": "List dated venue leads",
     "propose_venue": "Save additional venue lead",
     "navigate_venue": "Open venue and list public links",
@@ -360,6 +362,47 @@ TOOL_SCHEMAS = {
     "save_plan": _plan_schema(SavePlanInput),
     "modify_plan": _plan_schema(ModifyPlanInput),
     "read_plan": _plan_schema(ReadPlanInput),
+    "read_system_memory": _schema(
+        {
+            "lesson_id": {"type": "string", "minLength": 1},
+            "version": {"type": "integer", "minimum": 1},
+            "tags": {"type": "array", "maxItems": 8,
+                     "items": {"type": "string", "minLength": 1}},
+            "category": {"type": "string", "minLength": 1},
+            "after_id": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+        }, [],
+    ),
+    "prepare_draft_review": _schema(
+        {
+            "title": {"type": "string", "minLength": 1, "maxLength": 200},
+            "text": {"type": "string", "minLength": 1, "maxLength": 48000},
+            "citations": {"type": "array", "maxItems": 16, "items": _schema(
+                {"source_id": {"type": "string", "minLength": 1},
+                 "span_id": {"type": "string", "minLength": 1}},
+                ["source_id", "span_id"],
+            )},
+            "limitations": {"type": "array", "maxItems": 16,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 1000}},
+            "review_passage_refs": {"type": "array", "maxItems": 16, "items": _schema(
+                {"kind": {"type": "string", "enum": ["source_passage"]},
+                 "id": {"type": "string", "minLength": 1},
+                 "version": {"type": "integer", "minimum": 1}},
+                ["kind", "id", "version"],
+            )},
+            "intended_scope_completion": _schema(
+                {"reason": {"type": "string", "minLength": 1},
+                 "decisions": {"type": "array", "items": _schema(
+                     {"control_id": {"type": "string", "minLength": 1},
+                      "control_version": {"type": "integer", "minimum": 1},
+                      "disposition": {"type": "string", "enum": ["continue", "defer"]}},
+                     ["control_id", "control_version", "disposition"],
+                 )}}, ["reason", "decisions"],
+            ),
+            "expected_version": {"type": "integer", "minimum": 0},
+        },
+        ["title", "text", "citations", "limitations"],
+    ),
     "browser_search": _schema({}, []),
     "read_browser_search_result": _schema(
         {"response_id": {"type": "string", "minLength": 1},
@@ -533,16 +576,23 @@ TOOL_SCHEMAS = {
                 ),
             },
             "limitations": {"type": "array", "items": {"type": "string"}},
-            "answer_request_id": {"type": ["string", "null"]},
+            "answer_request_id": {
+                "type": ["string", "null"],
+                "description": "Only for replying to incoming_request. Omit for your own outgoing peer request; review its answer with review_peer_answer.",
+            },
             "scope_completion": {**_schema(
                 {
-                    "reason": {"type": "string"},
+                    "reason": {"type": "string", "description":
+                               "Explain why the current evidence supports this scope decision, or name the remaining peer/evidence limit."},
                     "decisions": {
                         "type": "array",
+                        "description": "Targets are separate optional task controls returned by list_optional_work; use [] when none need a decision.",
                         "items": _schema(
                             {
-                                "control_id": {"type": "string"},
-                                "control_version": {"type": "integer"},
+                                "control_id": {"type": "string", "description":
+                                               "mission_task_control ID from list_optional_work; not a board_proposal ID."},
+                                "control_version": {"type": "integer", "description":
+                                                    "Current version of that mission_task_control; not the proposal version."},
                                 "disposition": {"type": "string", "enum": ["continue", "defer"]},
                             },
                             ["control_id", "control_version", "disposition"],
@@ -550,7 +600,8 @@ TOOL_SCHEMAS = {
                     },
                 },
                 ["reason", "decisions"],
-            ), "type": ["object", "null"]},
+            ), "type": ["object", "null"], "description":
+                "Decide other optional work while publishing this task, using control IDs from list_optional_work. To defer this active optional task, use defer_work with its proposal ID/version. Null leaves obligations open."},
         },
         ["title", "text", "citations", "limitations"],
     ),
@@ -573,7 +624,8 @@ TOOL_SCHEMAS = {
     ),
     "read_context_page": _schema(
         {
-            "inclusion_id": {"type": "string"},
+            "inclusion_id": {"type": "string", "description":
+                             "Copy current older_records.inclusion_id, not a report ID."},
             "cursor": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1},
         },
@@ -587,8 +639,10 @@ TOOL_SCHEMAS = {
             "id": {"type": "string", "description":
                    "Exact target record ref.id, separate from inclusion_id."},
             "version": {"type": "integer"},
-            "offset": {"type": "integer", "minimum": 0},
-            "limit": {"type": "integer", "minimum": 1},
+            "offset": {"type": "integer", "minimum": 0,
+                       "description": "Character offset in this saved record's serialized text."},
+            "limit": {"type": "integer", "minimum": 1,
+                      "description": "Maximum characters to read, not a record count. A limit of 1 returns one character; use a useful text window such as 2000 when needed."},
         },
         ["inclusion_id", "kind", "id", "version", "offset", "limit"],
     ),
@@ -613,8 +667,10 @@ TOOL_SCHEMAS = {
     ),
     "defer_work": _schema(
         {
-            "proposal_id": {"type": "string"},
-            "proposal_version": {"type": "integer"},
+            "proposal_id": {"type": "string", "description":
+                            "board_proposal ID of optional work, including this active task; not a mission_task_control ID."},
+            "proposal_version": {"type": "integer", "description":
+                                 "Current version of that board_proposal; not a control version."},
             "reason": {"type": "string"},
         },
         ["proposal_id", "proposal_version", "reason"],
@@ -642,10 +698,13 @@ TOOL_SCHEMAS = {
             "reason": {"type": "string"},
             "decisions": {
                 "type": "array",
+                "description": "Decisions about other optional task controls returned by list_optional_work.",
                 "items": _schema(
                     {
-                        "control_id": {"type": "string"},
-                        "control_version": {"type": "integer"},
+                        "control_id": {"type": "string", "description":
+                                       "mission_task_control ID from list_optional_work; not a board_proposal ID."},
+                        "control_version": {"type": "integer", "description":
+                                            "Current version of that mission_task_control; not the proposal version."},
                         "disposition": {"type": "string", "enum": ["continue", "defer"]},
                     },
                     ["control_id", "control_version", "disposition"],
@@ -657,6 +716,26 @@ TOOL_SCHEMAS = {
 }
 TOOL_SCHEMAS.update(CATALOG_TOOL_SCHEMAS)
 TOOL_SCHEMAS.update(OBSERVATION_TOOL_SCHEMAS)
+LINKED_PEER_DECLINE_SCHEMA = {
+    **TOOL_SCHEMAS["decline_peer_request"],
+    "properties": {
+        **TOOL_SCHEMAS["decline_peer_request"]["properties"],
+        "covered_by_request_ref": _schema(
+            {"kind": {"type": "string", "const": "mail_request"},
+             "id": {"type": "string", "minLength": 1},
+             "version": {"type": "integer", "minimum": 1}},
+            ["kind", "id", "version"],
+        ),
+    },
+}
+LINKED_PEER_DECLINE_DESCRIPTION = (
+    "Decline a directed request addressed to you. Use the exact ID and version "
+    "from incoming_request and give a brief reason. If an earlier request covers "
+    "the same work, pending or answered, copy its exact ref from "
+    "incoming_request.earlier_requests into covered_by_request_ref. Answer normally "
+    "when new evidence, a gap, or an intentional recheck warrants fresh work. "
+    "The requester receives your disposition; your task can continue."
+)
 _PEER_REPORT_FIELDS = {
     "title": {"type": "string"},
     "text": {"type": "string"},
@@ -730,6 +809,8 @@ TOOL_DESCRIPTIONS = {
     "current task state and stale-reference markers. No arguments reads the current "
     "plan. The note text contains its structured JSON when current source use permits. "
     "A plan is a continuation aid, not accepted evidence or permission to execute work.",
+    "read_system_memory": "List paged reviewed current-head lessons, optionally filtered by tags or category; follow next_after_id. Supply lesson_id and version together to read one exact current reviewed lesson. Generalized corrections are guidance, not source evidence or permission to read their originating runs. Rejected, superseded, restricted and stale versions are unavailable.",
+    "prepare_draft_review": "Optional final check: save this task's candidate report and return exact currently permitted checked passages beside it for the next model turn. Supply current source/span citations and optional exact challenge passage refs. expected_version is 0 for a first draft, then the last saved draft version. This is a private draft, not publication, a support verdict, or a scope decision; publish_result remains directly available.",
     "board_read": "List open proposal refs, optional work and current registered peer IDs when available, without report or source text. "
     "No arguments.",
     "discover_capabilities": "List this role's tools, purposes and current access. Does not enable tools.",
@@ -769,14 +850,18 @@ TOOL_DESCRIPTIONS = {
     "use source_refs from the inventory and working_sources_expected_version from the "
     "source-free notice (0 before a first selection). Source and inventory versions are "
     "separate. An empty list is allowed; source-use permissions are unchanged.",
-    "publish_result": "Save report with inspected source/span citations and limits. Before submitting, verify every claim and limitation against inspected text: nonsignificance is not equivalence or noninferiority; preserve treatment-arm and subgroup qualifiers; missing abstract details are not proven absent from the study. To answer a peer, use the trusted incoming_request.reply.answer_request_id; attribute peer input. Other work may continue.",
+    "publish_result": "Save report with checked source/span citations and limits; keep treatment-arm and subgroup qualifiers. To answer a peer, use incoming_request.reply.answer_request_id. Review outgoing answers first; other work may continue.",
     "review_peer_answer": "Review an answer to your request using request_id, answer_id, "
-    "disposition answered or partly_answered, and reason. Saves your review, not a report.",
-    "read_context_page": "List omitted saved record refs and previews by inclusion_id. "
-    "Use a positive item limit and follow next_cursor. For full text, use a supplied "
-    "read_request with read_context_record.",
-    "read_context_record": "Read authorized saved record windows by supplied read_request "
-    "or exact inclusion_id/kind/id/version. Follow next_request; offset=0 with "
+    "disposition answered or partly_answered, and reason. Credit the peer only "
+    "for claims in its answer or linked report; mark missing requested content "
+    "partly_answered even if the source contains it. Saves your review, not a report.",
+    "read_context_page": "List omitted refs using current older_records.inclusion_id "
+    "(not a report ID); follow next_cursor. For report text, use "
+    "read_context_record with a permitted read_request; request_capability "
+    "for read_context_record first if it is not attached.",
+    "read_context_record": "Read authorized saved record windows. For read_request, "
+    "call its tool and pass the other fields as arguments; omit tool itself. "
+    "Offset and limit count characters. Follow next_request; offset=0 with "
     "next_offset=null ends this saved version, not source coverage. "
     "Original source text uses read_source_window.",
     "write_note": "Save this actor's task note using note_id and text, with category "
@@ -794,21 +879,21 @@ TOOL_DESCRIPTIONS = {
     "revise_work": "Revise a current proposal, including your task, by proposal_id/version "
     "and reason. Supply objective or next_action changes as needed. Returns the new "
     "proposal version; earlier records remain saved.",
-    "defer_work": "Defer an optional branch using its current proposal_id/version and "
-    "reason. Saves that branch's deferral; it does not complete the mission.",
+    "defer_work": "Defer optional work, including this active task, using its current "
+    "board_proposal ID/version and a reason. Saves deferral without publishing a report.",
     "invite_peer": "Offer a configured role by recipient_alias an open proposal_id/version "
     "with objective and expected_artifact. Returns an invitation for that peer to accept, "
     "decline or counter; use peer_request to question an already registered peer.",
     "respond_invitation": "Decide the invitation assigned to your current task using "
     "decision: accepted, declined or countered, with counter text when countering. "
     "The host supplies the invitation identity and records the outcome.",
-    "list_optional_work": "List optional tasks and exact control versions for this run "
-    "when choosing which to continue or defer. No arguments. Use board_read for open "
-    "proposals as well as optional work.",
+    "list_optional_work": "List other optional tasks with exact mission_task_control "
+    "IDs/versions for scope decisions. These differ from board_proposal IDs/versions "
+    "used by defer_work. No arguments.",
     "propose_scope_completion": "Propose completion of requested scope with a reason. "
-    "For new missions, omitted optional work continues; give exact control versions only "
-    "for explicit continue/defer decisions. Older saved participation policies require "
-    "decisions for every open optional control.",
+    "For separate optional work, use control IDs/versions from list_optional_work, "
+    "not proposal IDs. New missions continue omitted work; older saved policies "
+    "require decisions for every open optional control.",
 }
 TOOL_DESCRIPTIONS.update(CATALOG_TOOL_DESCRIPTIONS)
 TOOL_DESCRIPTIONS.update(OBSERVATION_TOOL_DESCRIPTIONS)

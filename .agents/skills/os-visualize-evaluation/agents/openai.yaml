@@ -1,0 +1,4 @@
+interface:
+  display_name: "OS · Visualize evaluation"
+  short_description: "Visualize research evaluation plans and evidence"
+  default_prompt: "Use $os-visualize-evaluation to show the selected run plan and evidence-backed results in chat."

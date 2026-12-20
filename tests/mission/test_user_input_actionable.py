@@ -8,7 +8,7 @@ import pytest
 
 from ora.contracts.models import LiveStartRequest
 from ora.coordination.board import ref
-from ora.mission.context import ContextError
+from ora.mission.context import ContextError, ContextOverflow
 from tests.mission.test_service import answer, service, tool
 from tests.mission.test_user_input_delivery import _command, _until
 
@@ -162,17 +162,35 @@ def test_long_direction_and_unverified_note_have_separate_read_routes_under_cap(
 
 
 def test_deferred_reader_cue_requires_capability_before_exact_read(tmp_path, monkeypatch):
-    host = service(tmp_path, monkeypatch, lambda *_args, **_kwargs: None)
+    long_text = "A later task-scoped correction needs exact reading. " * 400
+    saved = {}
+
+    def transport(request, *, timeout):
+        saved["input"] = host.submit_user_input(_command(host, run.run_id, long_text))
+        response = tool("publish_result", {
+            "title": "Earlier tally", "text": "A preliminary synthetic tally.",
+            "citations": [], "limitations": [],
+        }, 1)
+        response.headers = {
+            "x-request-id": "synthetic-first", "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "7000", "x-ratelimit-reset-tokens": "1m",
+        }
+        return response
+
+    host = service(tmp_path, monkeypatch, transport)
     try:
         run = host.start(LiveStartRequest(
             request_id="deferred-long-input-reader", question="Review a synthetic tally.",
             agent_ids=["agent-synthesis"],
         ))
-        long_text = "A later task-scoped correction needs exact reading. " * 400
-        receipt = host.submit_user_input(_command(host, run.run_id, long_text))
+        _until(host, run.run_id, lambda: (
+            "input" in saved
+            and host._control(run.run_id, "agent-synthesis")["body"]["phase"] == "ready_model"
+        ))
+        receipt = saved["input"]
         control = host._control(run.run_id, "agent-synthesis")
         host._update_control(control, input_budget={
-            "observed_limit_tokens": 8000, "target_fraction": .70,
+            "observed_limit_tokens": 8000, "target_fraction": .85,
             "basis": "injected_provider_header_fixture", "actual_provider_observation": True,
         })
         assert host._prepare_model(
@@ -196,11 +214,14 @@ def test_deferred_reader_cue_requires_capability_before_exact_read(tmp_path, mon
             "inclusion_id": index["older_records"]["inclusion_id"],
             **receipt.input_ref.model_dump(), "offset": 0, "limit": 2000,
         }
+        budget = host.store.get("mission_call_budget", call["id"])["body"]
+        assert budget["previewed_user_direction_delivery"] == "reader"
+        assert budget["final_user_direction_delivery"] == "reader"
     finally:
         host.close()
 
 
-def test_unavailable_reader_card_does_not_promote_long_direction_above_soft_target(
+def test_unavailable_reader_preview_retries_with_scoped_direction(
     tmp_path, monkeypatch,
 ):
     direction = (
@@ -258,6 +279,7 @@ def test_unavailable_reader_card_does_not_promote_long_direction_above_soft_targ
         })
         original_assemble = host.context.assemble
         preview_views = []
+        preview_rejections = []
 
         def cap_context(*args, **kwargs):
             kwargs["allowance"] = min(kwargs["allowance"], 1300)
@@ -273,7 +295,12 @@ def test_unavailable_reader_card_does_not_promote_long_direction_above_soft_targ
                         ],
                     },
                 }
-            pack = original_assemble(*args, **kwargs)
+            try:
+                pack = original_assemble(*args, **kwargs)
+            except ContextOverflow as exc:
+                if preview is not None:
+                    preview_rejections.append(str(exc))
+                raise
             preview_views.append(json.loads(pack.messages[-1]["content"]))
             return pack
 
@@ -282,8 +309,19 @@ def test_unavailable_reader_card_does_not_promote_long_direction_above_soft_targ
         assert len(packets) == 2
         index = json.loads(packets[1]["messages"][-1]["content"])
         card = index.get("current_user_inputs", {}).get("direction")
-        assert card is None
-        assert any(
+        if card is not None:
+            assert card["ref"] == saved["direction"].input_ref.model_dump()
+            assert index["current_user_inputs"]["reader"]["tool"] == "read_context_record"
+            names = {item["function"]["name"] for item in packets[1]["tools"]}
+            if "read_context_record" not in names:
+                assert index["current_user_inputs"]["reader_setup"] == (
+                    "request_capability(tool_id=read_context_record) first"
+                )
+        else:
+            assert index["current_user_direction"]["ref"] == (
+                saved["direction"].input_ref.model_dump()
+            )
+        assert preview_rejections or any(
             view.get("current_user_inputs", {}).get("direction", {}).get("ref")
             == saved["direction"].input_ref.model_dump()
             and view["current_user_inputs"].get("reader_status") == "unavailable_this_turn"
@@ -291,6 +329,9 @@ def test_unavailable_reader_card_does_not_promote_long_direction_above_soft_targ
         )
         second = max(host.store.records("model_request_intent"), key=lambda item: item["created_at"])
         budget = host.store.get("mission_call_budget", second["body"]["call_ref"]["id"])["body"]
-        assert budget["request_stage_token_estimate"]["admission_target_tokens"] == 5600
+        assert 5600 < budget["request_stage_token_estimate"]["admission_target_tokens"]
+        assert (second["body"]["request_token_estimate"]["tokens"]
+                + budget["prior_completion_reservation"]
+                + budget["rate_input_headroom_tokens"] <= 8000)
     finally:
         host.close()

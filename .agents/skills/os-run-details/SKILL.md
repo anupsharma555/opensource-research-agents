@@ -2,16 +2,30 @@
 name: os-run-details
 description: Explain an exact OpenSource Research Agents run or parent/follow-up sequence from saved evidence, in chat or a requested private report. Use for readable summaries, numbered steps, actual output, diagnostics and usage; this does not start a new evaluation.
 metadata:
-  version: 0.1.22
+  version: 0.1.30
 ---
 
 # Explain a saved research run
+
+When available, read and apply `$codex-general-avoid-ai-slop` while writing or
+revising a run report. It is a user-level Codex skill, so do not assume it is
+installed in a cloud or remote checkout. In every environment, use concrete,
+natural language, keep the source-backed detail, and remove wording that makes
+the reader decode an internal label before understanding what happened.
 
 Give the user one readable, end-to-end account of the **selected** run. Default to
 read-only inspection. Do not start or resume a host, submit or retry work, alter
 holds, change profiles, or invoke providers to fill a gap. Do not open Atlas
 unless the user asks for interface evidence. This is a Codex development skill;
 research agents do not load it.
+
+For Neat, identify the saved OpenRouter actor route separately from Sage's
+same-named GPT-OSS model. Show the configured 50K complete-input, 10K output
+and 10-RPM local ceilings as settings, never as measured upstream capacity.
+Report actual token/cost fields and the served endpoint from saved response or
+generation metadata when present; otherwise mark cost or endpoint unknown.
+Use `$os-model-usage` with `--provider openrouter` for Neat period totals;
+its Groq mode remains separate.
 
 When the user asks to save or revise reports, write the report artifacts while
 keeping runtime state, original receipts, profiles and holds unchanged. Keep
@@ -38,6 +52,17 @@ Immediately below every saved report's title, show **Report completed:** with
 the current revision's completion date, time and timezone. Use **Report updated
 (draft):** until finalized. This timestamps the report, not mission completion;
 keep run timing separate. Apply this to `report.md`, `RESULT.md` and batch reports.
+For an evaluation report, place **What are we testing?** immediately after that
+timestamp and before the summary paragraph. Answer it in one or two plain
+sentences about the specific behavior this run could show, including a later
+condition when relevant. Do not put an internal check code or tool name alone
+in this field. Immediately after it, add **Which checklists are we testing?**
+and one short line per applicable exact checklist label. Give each item's result
+**in this run** (Completed, Partial, Failed, or Unexercised), the current tracker
+state when known, and the concrete reason beside any incomplete result. Keep a
+failed earlier run distinct from a later run that completed the same checklist.
+Then give the narrative summary. Ordinary research runs do not need these
+evaluation fields.
 
 Lead the summary with one short, self-contained paragraph: what the task was about, what
 the test was checking (for evaluations), and what actually happened. Name the
@@ -59,7 +84,13 @@ research runs, explain the requested outcome without inventing an evaluation.
 Reconstruct the sequence from the original request through accepted output:
 
 1. **Input.** Show the saved user question and scope, supplied material or source
-   identities, chosen agents, model/settings and credential *profile label*. For
+   identities, chosen agents, model/settings and credential *profile label*. In
+   **Starting material** or the input section, list each supplied source with a
+   descriptive clickable link to its recorded original page, abstract or document;
+   an identifier alone is insufficient. Link newly retrieved sources where first
+   introduced in the steps. For local-only material, link the available retained
+   file; if no usable link exists, say so without inventing one. Keep original
+   source links distinct from the exact retained copy used in the run. For
    follow-ups, identify the exact parent snapshot and accepted target. Check the
    captured request for what evidence and task text actually reached each model
    call. A source in the library or a prepared intent alone does not prove delivery.
@@ -114,6 +145,12 @@ Reconstruct the sequence from the original request through accepted output:
    Check consequential claims against the exact permitted
    passages and counterevidence; label scientific assessment separately from
    execution status. A citation pointer alone is not support.
+   When displaying a complete model-authored answer in a report, place one
+   opening `"` before it and one closing `"` after it. Quote each distinct
+   saved answer separately, leaving the model's words, citations and internal
+   formatting unchanged between those marks. Keep evaluator prose outside the
+   quotes. Do not add a quote marker to every line or make a paraphrase look like
+   the exact answer.
 4. **Usage, timing and state.** Count every attempted provider request, including
    failures and uncertain dispatches, separately from captured responses and
    usage-bearing responses. A local dispatch marker alone does not establish an
@@ -145,10 +182,27 @@ paragraph. Preserve the original task, meaningful actions, complete actual answe
 and evidence assessment. Shorten the format for a narrow chat question without
 dropping requested facts.
 
+Use **selective bolding** in your own report prose to help a reader scan the
+result: emphasize the checklist outcome, the decisive cause or consequence of a
+problem, and a critical limitation or next action when it would otherwise be
+easy to miss. Bold short, specific phrases such as **the optional task was marked done**
+or **no starting time estimate was saved**. Do not bold whole paragraphs,
+every step, or routine labels just for decoration. Leave the exact model answer
+inside its quotation marks unchanged, including any emphasis the model used.
+
 Make labeled fields understandable on their own. For Partial, missing, rejected
 or failed results, append one short explanation of the recorded reason and its
 practical effect. Do not leave the reader dependent on a later diagnostic paragraph
 to understand the line; keep the fuller evidence and uncertainty there.
+Apply this in the opening summary and each numbered step too: name the problem,
+then immediately explain its supported cause and consequence. If the cause is
+unknown, say what the saved evidence does show and what remains unknown in that
+same paragraph. For example, explain that OSRA rejected a choice because the
+task version supplied with it was older than the current task, and that no
+decision was saved; do not stop at “scope decision rejected” or save the why for
+a separate diagnostics section. Define a necessary term at first use and replace
+vague location words with a section, page, position or ordinary description
+such as “near the bottom of the document.”
 
 1. **Summary:** one short paragraph answering **What was this about? What was
    being tested? What happened?** Include meaningful actions and the stopping
@@ -207,7 +261,7 @@ to understand the line; keep the fuller evidence and uncertainty there.
    condition in plain language, and state what was or was not saved or executed.
    Identify the supported next action when known; do not substitute an opaque
    status or field name for the explanation.
-   independent failures separate. Explain which earlier fix actually worked and
+   Keep independent failures separate. Explain which earlier fix actually worked and
    its proof limit; cached fetches or deduplicated text do not prove useful progress.
    Do not infer the model's interpretation from an action alone or propose a new
    repair as though it has already been implemented or tested.
@@ -248,6 +302,11 @@ When a run targets tracker checklist items, include a compact **Checklist outcom
 table in the main report and name newly completed items in the chat handoff. Use
 the exact issue/check label, observed outcome, supporting evidence and verified
 tracker state; distinguish completed, partial, failed and unexercised requirements.
+For an open check, state the missing behavior first. Discuss a tool or saved
+record type only when it explains that gap; do not make it an unstated criterion.
+Then state why the behavior was not observed: the first divergent action, the
+model/host/evaluator/provider decision that followed, and whether the later
+step was attempted at all. Do not leave a list of absent steps without a cause.
 Say **None newly completed** when appropriate. A result eligible for closure is
 not a saved tracker update: change checkboxes only when authorized and supported,
 then read them back. Preserve broader or conditional requirements that this run
@@ -271,7 +330,7 @@ Never reproduce Codex conversation logs or private instructions in these exports
 Reporting alone does not justify another API run or a full test suite.
 
 Use `$os-qualify-run` when the user also wants a deeper execution or scientific
-qualification, and `$os-groq-usage` for broader account-period accounting. Read
+qualification, and `$os-model-usage` for provider-separated period accounting. Read
 those skills before applying them. Their helpers may write private receipts, so
 do not run them merely to produce this read-only chat snapshot. Missing capture,
 unsupported record shapes and unavailable host state remain explicit limits.

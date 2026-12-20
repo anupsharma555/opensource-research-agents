@@ -1,7 +1,7 @@
 {
   "schema": "ora.runtime_skill.v1",
   "skill_id": "task-planning",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "instruction_only": true,
   "purpose": "Keep goals, evidence and next actions aligned during complex work using an optional plan template and focused revisions.",
   "trigger": "Use when uncertainty, multiple next actions, or coordination makes a saved plan useful; simple questions may finish directly.",
@@ -12,15 +12,15 @@
   "instruction_variants": {
     "concise": {
       "path": "runtime_skills/task_planning/CONCISE.md",
-      "sha256": "4700a84ddaae8ca210add9313379c0d2a8bcf1882e05c4d3c4ee25878113b50a"
+      "sha256": "6efbb40e159234f87b2864dd3186a1fe4ac3a89ce5c8cd9e88f671839531044a"
     },
     "rich": {
       "path": "runtime_skills/task_planning/RICH.md",
-      "sha256": "6251b899acdd9d46ba146ea5edd108619acf7360f03d04c95aed015438392bd6"
+      "sha256": "3dcc53bc911465c93682450149840a1805cc41d57820ddf92294e28c3b11ef6d"
     }
   },
   "example": {
     "path": "runtime_skills/task_planning/example.json",
-    "sha256": "7b97aff62b809badb19a1a536d8aee6d6cc9174330860843fafde9b44f0e760d"
+    "sha256": "a8224c37aa8066f57adfbbdf71592bce4c1caab4694951da74ed05865efd074b"
   }
 }

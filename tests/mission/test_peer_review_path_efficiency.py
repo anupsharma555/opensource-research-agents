@@ -233,6 +233,13 @@ def test_peer_answer_review_mechanical_path(
         assert complete is not None or inline_complete, (
             "Review requires the whole report projection in the current sent model input"
         )
+        instructions = packet["messages"][0]["content"]
+        assert "credit the peer only for claims in its answer or linked report" in instructions
+        assert "fact found only in the source as your own source finding" in instructions
+        review_schema = next(item["function"] for item in packet["tools"]
+                             if item["function"]["name"] == "review_peer_answer")
+        assert "mark missing requested content partly_answered even if the source contains it" in (
+            review_schema["description"])
         visible_review_routes = [
             item for key in ("peer_answer_review_cues", "peer_answer_previews")
             for item in index.get(key, [])

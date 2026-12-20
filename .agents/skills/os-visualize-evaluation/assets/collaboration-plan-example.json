@@ -1,0 +1,195 @@
+{
+  "title": "Can the methods check continue while the summary waits?",
+  "task": "One synthetic research mission with two independent tasks.",
+  "briefing": {
+    "agents": [
+      {
+        "name": "Summary peer",
+        "role": "Draft the brief.",
+        "model": "openai/gpt-oss-120b",
+        "provider": "OpenRouter · Target",
+        "settings": "Medium reasoning proposed. Actor binding pending."
+      },
+      {
+        "name": "Methods peer",
+        "role": "Check the evidence independently.",
+        "model": "openai/gpt-oss-120b",
+        "provider": "OpenRouter · Target",
+        "settings": "Medium reasoning proposed. Actor binding pending."
+      }
+    ],
+    "setup_note": "Synthetic design. Verify both actor bindings and exact packets before dispatch.",
+    "context": "A fictional clinic is reviewing which appointments its attendance study counted.",
+    "design": "Both tasks are created at mission start. The summary needs the methods peer’s check before it can qualify attendance.",
+    "model_input": {
+      "summary": "Both agents receive a short fictional methods passage and their assigned role.",
+      "question": "Check what the attendance result counts. Include an independent methods check before finalizing the brief.",
+      "scope": "Use the supplied passage only."
+    },
+    "hypothesis_title": "Independent progress during a wait",
+    "hypothesis": "If the summary peer saves a wait for a methods check, the methods peer will finish its check during the wait. The accepted reply will let the same summary task resume and qualify the attendance result.",
+    "evaluation": [
+      {
+        "label": "During the wait",
+        "detail": "The saved wait precedes the methods peer’s source-backed work."
+      },
+      {
+        "label": "After the reply",
+        "detail": "The summary peer receives the accepted check and uses a specific supported point in the saved brief."
+      }
+    ],
+    "evidence": [
+      {
+        "kind": "input",
+        "label": "Fictional methods passage",
+        "detail": "Defines how replacement appointments were treated.",
+        "excerpt": "Only attendance at the original appointment time was counted."
+      },
+      {
+        "kind": "rubric",
+        "label": "Interpretation",
+        "detail": "The result applies to original appointments. Attendance at replacement visits remains unknown."
+      }
+    ],
+    "success": [
+      "The methods peer makes useful progress while the summary peer waits.",
+      "The accepted reply is delivered and its specific limitation is used in the same summary task.",
+      "Both tasks retain their saved work and each accepted effect settles once."
+    ],
+    "tools": [
+      {
+        "kind": "expected",
+        "tool": "peer_request",
+        "when": "Ask for the independent check."
+      },
+      {
+        "kind": "expected",
+        "tool": "wait_for_dependencies",
+        "when": "The conclusion depends on the unanswered request."
+      },
+      {
+        "kind": "expected",
+        "tool": "publish_result",
+        "when": "Save the cited appraisal against the exact request."
+      },
+      {
+        "kind": "conditional",
+        "tool": "read_context_record",
+        "when": "Recover the exact accepted appraisal if its content is omitted."
+      },
+      {
+        "kind": "excluded",
+        "tool": "External search",
+        "when": "The supplied passage is the only source."
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "start",
+      "label": "Start both tasks"
+    },
+    {
+      "id": "request",
+      "label": "Establish the request"
+    },
+    {
+      "id": "work",
+      "label": "Progress during the wait"
+    },
+    {
+      "id": "reply",
+      "label": "Deliver the accepted reply"
+    },
+    {
+      "id": "use",
+      "label": "Use the reply"
+    }
+  ],
+  "cases": [
+    {
+      "id": "summary",
+      "label": "Summary peer",
+      "input": "The passage and the brief assignment.",
+      "step_labels": {
+        "start": "1 · Start Task A",
+        "request": "2 · Request a check and wait",
+        "work": "3 · Wait while the methods peer checks",
+        "reply": "4 · Resume and receive the reply",
+        "use": "5 · Qualify the brief"
+      },
+      "checks": {
+        "start": "Save the summary task at mission start.",
+        "request": "Save the directed question and the wait on that exact request.",
+        "work": "Remain waiting during the methods check.",
+        "reply": "The accepted reply reaches a sent input for the same task.",
+        "use": "Apply a point from the reply to the supported brief."
+      },
+      "tools_by_step": {
+        "request": [
+          {
+            "kind": "expected",
+            "tool": "peer_request",
+            "when": "Ask for the independent check."
+          },
+          {
+            "kind": "expected",
+            "tool": "wait_for_dependencies",
+            "when": "The conclusion depends on the unanswered request."
+          }
+        ],
+        "reply": [
+          {
+            "kind": "conditional",
+            "tool": "read_context_record",
+            "when": "Recover the exact accepted appraisal if its content is omitted."
+          }
+        ]
+      }
+    },
+    {
+      "id": "methods",
+      "label": "Methods peer",
+      "input": "The passage and the methods-check assignment.",
+      "step_labels": {
+        "start": "1 · Start Task B",
+        "request": "2 · Receive the question",
+        "work": "3 · Check the attendance definition",
+        "reply": "4 · Submit the cited reply",
+        "use": "5 · Retain the accepted reply"
+      },
+      "checks": {
+        "start": "Save the methods task at the same mission start.",
+        "request": "Receive the directed question.",
+        "work": "Identify the source-defined outcome while the summary task waits.",
+        "reply": "Publish a cited answer against the saved request.",
+        "use": "Preserve the accepted answer and source reference."
+      },
+      "tools_by_step": {
+        "reply": [
+          {
+            "kind": "expected",
+            "tool": "publish_result",
+            "when": "Save the cited appraisal against the exact request."
+          }
+        ]
+      }
+    }
+  ],
+  "handoffs": [
+    {
+      "step": "request",
+      "from": "summary",
+      "to": "methods",
+      "label": "Focused request",
+      "detail": "The summary peer asks how replacement appointments were treated and saves its wait."
+    },
+    {
+      "step": "reply",
+      "from": "methods",
+      "to": "summary",
+      "label": "Accepted appraisal",
+      "detail": "The host links the cited appraisal to the request and wakes the original summary task."
+    }
+  ]
+}

@@ -19,6 +19,15 @@ for their own HTTP requests.
 scripts/dev live serve --runtime mission --allow-model-calls --state-dir .local/research
 ```
 
+To make reviewed procedural lessons available across separate mission state
+directories, explicitly add `--system-memory-dir .local/system-memory` to each
+mission host launch. This is a separate private versioned StateStore; the host
+does not discover or create a global lesson store implicitly. Candidate lessons
+are retained for review but never shown to peers. Current reviewed lessons are
+advisory context, with an exact deferred reader for the growing list; they do
+not grant access to old runs or source text. Without this option, a mission
+host uses its own state directory for lessons shared among runs there.
+
 Keep this host process running. Starting it also reconstructs unfinished eligible
 work already saved in that directory. In a second terminal:
 
@@ -58,6 +67,16 @@ of scientific turns. Actual provider rate limits can delay a call; the saved
 wait and next attempt remain inspectable. Model, source-use and capability
 settings are saved for each attempt. There is no implicit provider/account
 fallback.
+
+Each actor's model turn permits two automatic retries after captured HTTP
+500/502/503/504 failures, with saved exponential backoff and stable jitter;
+the provider's longer `Retry-After` wins. A third consecutive failure pauses
+that actor until a new user direction or explicit review. Confirmed no-effect
+transport failures separately have the scheduler's two-retry allowance.
+Minute-rate waits follow the selected model and credential's saved quota scope;
+an oversized request must be made smaller before another dispatch. Unknown
+effects are reconciled, not automatically replayed. These retry counts do not
+limit successful scientific turns or count a daily-limit credential transition.
 
 ### Explicit primary and backup credentials
 
@@ -108,6 +127,110 @@ to new work, and this feature does not activate Backup in a running host.
 The transition has offline migration, restart and concurrent-account regression
 coverage. That coverage does not establish current provider allowance or prove
 that a particular live workspace has adopted the mapping.
+
+### Four pinned research peers
+
+By default, `actorRoutes: true` pins Sage (`agent-synthesis`) to Groq
+`openai/gpt-oss-120b`, Mxra (`agent-critique`) to Groq
+`qwen/qwen3.8-27b`, and optional Baxt (`agent-baxt`) to the native Google Gemini
+`gemini-3.5-flash-lite` API. Neat (`agent-neat`) is an evidence-preparation and
+synthesis research peer using OpenRouter's paid `openai/gpt-oss-120b` Chat
+Completions route with medium reasoning and default balanced provider selection
+among eligible non-Groq endpoints (`provider.ignore=["groq"]`).
+Selecting Baxt or Neat also enables actor routes. Baxt is a helper/reviewer;
+Neat can carry a primary research branch. Set `requiredAgentIds` according to
+the mission's actual dependencies. Existing saved model-binding version 1 runs keep
+their original choices and Groq behavior.
+The current Atlas form does not set `actorRoutes` for Sage/Mxra-only starts;
+use an explicit backend start request to choose actor routes. Follow-ups retain
+the parent's saved route version.
+
+For a two-peer OpenRouter test, set `provider` to `openrouter` in each actor's
+`agentModels` entry in the backend start request. This enables actor routing and
+keeps Sage's synthesis role and Mxra's independent critique role. Both actors use
+the same OpenRouter GPT-OSS model and Primary quota. For example, the model
+portion of the start request can be:
+
+```json
+{
+  "agentModels": {
+    "agent-synthesis": {"provider": "openrouter", "model": "openai/gpt-oss-120b", "reasoningEffort": "medium", "maxCompletionTokens": 10000},
+    "agent-critique": {"provider": "openrouter", "model": "openai/gpt-oss-120b", "reasoningEffort": "medium", "maxCompletionTokens": 10000}
+  }
+}
+```
+
+Choose both peers in `agentIds` and list both in `requiredAgentIds` when the
+research task needs their contributions. Each preserves its own waiting, tool,
+and report state. Additional registered OSRA roles can use the same per-actor
+OpenRouter option when they join future missions. Follow-ups inherit the exact provider choices. These actor
+overrides support text and local OCR. Auxiliary Groq vision uses a separate
+mission with explicit vision authorization.
+
+For collaborative starts, use `question` for the shared objective and optional
+`agentObjectives` for the starting peers' individual assignments. The mission
+question appears in `run_scope` and each peer's own assignment in
+`task.objective`. A peer with no listed assignment uses the mission question
+as its task objective. For example:
+
+```json
+{
+  "question": "Sage and Mxra are two separate agents collaborating on a brief about end-of-treatment and follow-up findings from the supplied abstracts.",
+  "agentIds": ["agent-synthesis", "agent-critique"],
+  "agentObjectives": {
+    "agent-synthesis": "Ask Mxra what the follow-up supports. Answer Mxra's question using the abstracts. Review Mxra's reply and use the exchange in the cited brief.",
+    "agent-critique": "Answer Sage's follow-up question using the abstracts. Ask Sage to verify the end-of-treatment comparisons and review Sage's answer."
+  }
+}
+```
+
+Each actor pins its own `credentialProfile` through `agentModels`; the run-level
+`credentialProfile` remains the default for Groq actors when an actor-specific
+choice is absent. Gemini Primary resolves `GEMINI_API_KEY`, and Gemini Backup
+resolves `GEMINI_API_KEY_BACKUP` from the process environment or the ignored
+root `.env`. Groq uses its existing two variables. OpenRouter resolves
+`OPENROUTER_API_KEY` and uses one configured route with no credential failover.
+The keys themselves are not stored in mission state. For actors with a verified
+backup route, a new actor-routed run opts into same-actor, same-model failover
+after a captured daily-limit refusal. The host preserves
+the task and prior accepted effects, records an exact transition, and will not
+bounce to a lane already marked exhausted. Timeout or unknown-effect states do
+not authorize a retry.
+
+Gemini needs `.local/gemini-credential-profiles.json` with both distinct,
+operator-verified project IDs/numbers, nonsecret quota-domain labels, Free tier
+verification, enabled flags, and current model limits. The file has no key
+values and is ignored by Git. A missing or unverified mapping prevents Baxt
+from starting. For the two currently checked Free tier projects, the model's
+observed limits were 15 requests/minute, 250,000 **input** tokens/minute, and
+500 requests/day per project; use each project's current AI Studio dashboard
+before changing these variables. The host's local 24-hour daily-request guard
+is conservative relative to Google's published Pacific-midnight reset. It does
+not establish a live remaining balance. Free-tier project status is an operator
+verification at configuration time, not a real-time billing API check; recheck
+that status before sending new sensitive work. Initial validation uses public
+or synthetic material because Google's Free tier data terms differ from paid
+service terms.
+
+The ignored `.local/openrouter-credential-profiles.json` starts disabled.
+Its current local admission values are 10 requests/minute, 50,000 estimated
+input tokens/request and 10,000 completion tokens/request. The 10 RPM value is
+an operator safety setting, not a verified paid-route provider limit. The
+50,000 input ceiling leaves headroom below the model's advertised 131,072
+token context; the complete native OpenRouter packet is estimated locally with
+the pinned OSS tokenizer plus a chat margin. The host's source/context packer
+uses that selected profile's input ceiling independently for each prepared turn.
+All OpenRouter actors using the Primary key share its request quota.
+Older material remains retrievable through normal saved-context readers. An
+advertised window or offline fit does not prove provider acceptance or per-minute
+throughput. OpenRouter actors use local function tools. Groq's native
+`browser_search` remains on compatible Groq routes.
+The selected upstream endpoint can vary between calls; an OpenRouter generation
+ID permits a later read-only provider/cost lookup. A new route can pin a provider
+with `provider.only`, but doing so changes the capacity question and requires a
+separately saved selection.
+Enable the profile only for an authorized paid test with an independently
+verified key spending cap and saved aggregate allowance.
 
 To hold calls on a selected key while retaining its unfinished runs, add
 `"enabled": false` to that profile's entry and restart the host at a known
@@ -268,7 +391,12 @@ in one transaction; an answer awaiting requester review cannot be replaced by a
 decline. The requester sees the declined status on a fresh turn and the
 attributed reason when the producing model input still permits its source use;
 otherwise the reason is withheld. A decline is neither an answer nor a review,
-and it does not complete the mission. Existing runs retain their pinned tool menus.
+and it does not complete the mission. The recipient can link a repeat to an exact
+earlier request for the same requester, recipient and task. The requester can
+follow the original's current status or read its saved appraisal through the
+normal permission-checked reader. The recipient can still answer a repeat when
+new evidence, an unresolved point, or an intentional recheck warrants fresh work.
+Existing runs retain their pinned tool menus.
 The offline checks establish this saved behavior; actual model choice and useful
 scientific collaboration still need separate qualification.
 

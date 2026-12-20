@@ -15,6 +15,7 @@ from tests.mission.test_service import ROOT
 
 CRITIC = "independent_methods_reviewer_critic"
 SYNTHESIS = "evidence_preparation_synthesis"
+ANALYSIS = "analysis"
 
 
 def _copy_package(tmp_path: Path) -> Path:
@@ -70,11 +71,39 @@ def test_registered_resources_reconstruct_from_exact_pages(resource):
 def test_inactive_optional_and_foreign_role_skill_are_denied():
     with pytest.raises(StateError, match="active"):
         _read(ROOT, CRITIC, "study-appraisal", "rich_instructions")
+    with pytest.raises(StateError, match="active"):
+        _read(ROOT, SYNTHESIS, "study-appraisal", "rich_instructions")
+    assert "# Study appraisal" in _read(
+        ROOT, SYNTHESIS, "study-appraisal", "rich_instructions",
+        active=["study-appraisal"],
+    )["text"]
     with pytest.raises(StateError, match="role-granted"):
-        _read(ROOT, SYNTHESIS, "study-appraisal", "example",
+        _read(ROOT, ANALYSIS, "study-appraisal", "example",
               active=["study-appraisal"])
     # A mandatory role-granted skill is active under the existing lifecycle rule.
     assert _read(ROOT, SYNTHESIS, "evidence-linking", "example")["text"]
+
+
+def test_research_action_review_rich_example_is_only_readable_while_active():
+    with pytest.raises(StateError, match="active"):
+        _read(ROOT, SYNTHESIS, "research-action-review", "rich_instructions")
+    guide = _read(
+        ROOT, SYNTHESIS, "research-action-review", "rich_instructions",
+        active=["research-action-review"],
+    )
+    assert "host-returned result" in guide["text"]
+    example = _read(ROOT, SYNTHESIS, "research-action-review", "example",
+                    active=["research-action-review"])
+    chunks = [example["text"]]
+    while example["next_request"]:
+        window = {key: value for key, value in example["next_request"].items()
+                  if key not in {"tool", "skill_id", "resource"}}
+        example = _read(ROOT, SYNTHESIS, "research-action-review", "example",
+                        active=["research-action-review"], **window)
+        chunks.append(example["text"])
+    assert json.loads("".join(chunks))["synthetic"] is True
+    with pytest.raises(StateError, match="active"):
+        _read(ROOT, SYNTHESIS, "research-action-review", "example")
 
 
 @pytest.mark.parametrize("resource,relative", [

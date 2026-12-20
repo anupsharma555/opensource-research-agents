@@ -167,7 +167,7 @@ def test_final_packet_preserves_previewed_user_direction(
         ))
         control = host._control(run.run_id, "agent-synthesis")
         host._update_control(control, input_budget={
-            "observed_limit_tokens": 8000, "target_fraction": .70,
+            "observed_limit_tokens": 8000, "target_fraction": .85,
             "basis": "injected_provider_header_fixture", "actual_provider_observation": True,
         })
         original_assemble = host.context.assemble
@@ -215,6 +215,7 @@ def test_final_packet_preserves_previewed_user_direction(
             tokens = intent["body"]["request_token_estimate"]["tokens"]
             assert budget["request_stage_token_estimate"]["admission_target_tokens"] > 5600
             assert tokens + budget["prior_completion_reservation"] + budget["rate_input_headroom_tokens"] <= 8000
+            assert budget["previewed_user_direction_delivery"] == "exact"
             assert budget["final_user_direction_delivery"] == "exact"
         else:
             with pytest.raises(ContextOverflow, match="Previewed current user direction"):

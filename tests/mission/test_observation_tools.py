@@ -361,6 +361,7 @@ def test_answered_request_and_completed_prerequisite_return_feedback(tmp_path) -
     assert result["control_delta"] == {}
     assert peer_store.records("mission_wait_decision") == []
 
+
     proposal_store = StateStore(tmp_path / "proposal")
     saved = fixture(proposal_store, dependency=True)
 
@@ -415,6 +416,40 @@ def test_answered_request_and_completed_prerequisite_return_feedback(tmp_path) -
     assert result["status"] == "dependency_available_for_review"
     assert result["available"][0]["status"] == "deferred"
     assert deferred_store.records("mission_wait_decision") == []
+
+
+def test_answered_owned_request_does_not_dereference_malformed_wait_target(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    saved = fixture(store)
+
+    def answer(tx):
+        prior = tx.get("mail_request", "request-ab")
+        saved_answer = tx.put("mail_answer", "answer-ab", {
+            "mission_id": "m", "request_id": prior["id"],
+        })
+        return tx.put("mail_request", prior["id"], {
+            **prior["body"], "status": "awaiting_review",
+            "cause_ref": saved["a_task"], "answer_refs": [ref(saved_answer)],
+        }, expected_version=prior["version"])
+
+    current = store.transact("synthetic-answer-before-wait", {}, answer, mission_id="m")
+    malformed = {
+        **peer_dependency(saved),
+        "request_version": current["version"],
+        "target_control_id": current["id"],
+        "target_control_version": current["version"],
+    }
+    result = record_wait_choice(
+        store, "answered-malformed-target", control_ref=saved["a"],
+        response_ref=saved["response"], dependencies=[malformed],
+        reason="Synthetic mistaken wait for a saved answer",
+    )
+    assert result["status"] == "dependency_available_for_review"
+    assert result["available"][0]["request_ref"] == ref(current)
+    assert result["available"][0]["requested_wait_valid"] is False
+    assert result["available"][0]["answer_refs"][0]["id"] == "answer-ab"
+    assert result["control_delta"] == {}
+    assert store.records("mission_wait_decision") == []
 
 
 def test_open_prerequisite_saves_exact_wait_without_changing_control(tmp_path) -> None:

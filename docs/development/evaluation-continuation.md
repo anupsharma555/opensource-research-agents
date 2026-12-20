@@ -38,8 +38,12 @@ invalidates the targeted condition (for example, a required source-backed reply
 contains a material unsupported claim), diagnose and repair that failure before
 retesting; deferral must not weaken the item's actual requirement.
 
-Changing the model or credential is a new condition, not a same-run continuation.
-Prepare a separate request and record all differences before comparing results.
+Changing the model remains a new condition. By default, continuation also keeps
+the original credential. A finite case can explicitly opt into same-model
+Primary/Backup failover with `--enable-credential-failover`. This changes only
+future calls after a confirmed daily token limit, using separately verified
+quota domains. It does not rewrite the request, saved run profile, earlier calls,
+or their usage. Record the credential transition when comparing results.
 
 ## Preserve the stopped case
 
@@ -62,6 +66,16 @@ Neither path replays an uncertain intent or executes unseen tool output. The
 controller rejects incomplete or inconsistent uncertain state,
 unrecognized failures, changed requests, different model/profile identity,
 and unrelated active runs. The provider's saved wait remains in force.
+
+For a stopped finite case with an exact captured daily HTTP 429, add
+`--enable-credential-failover` to the otherwise identical resume command. The
+private runtime enables both named credentials for that run. The host records
+the daily-limit receipt and an immutable model-specific transition before its
+next call uses the other credential. This works for the pinned GPT-OSS or Qwen
+selection in either direction when both credential domains are verified and
+distinct. A minute limit, an unverified domain, or an unavailable second
+credential does not authorize a switch. Keep this flag on later continuations
+of the opted-in run. New finite cases may use the flag before first dispatch.
 
 A clean token stop can block several peers before any HTTP request, even when
 all earlier responses are known. Validate each blocked candidate separately,
@@ -127,22 +141,35 @@ authorized addition through `--resume-token-ceiling-increase`; retain the origin
 sets the cumulative ceiling to 180,000, then subtracts all earlier usage and
 unknown reservations. This is an explicit evaluation allowance change, not a
 provider reset or permission to rewrite the saved ledger.
+For a later continuation of that new case, pass its now-current 180,000 ceiling
+as `--token-limit`; earlier ceiling revisions stay in the copied ledger.
 No source is restaged: the copied closed state retains the original run,
 accepted work, source versions and unresolved peer obligations.
+For a private continuation controller, pin an exact first packet only for that
+first dispatch. Check later packets against their own saved intent, actor, task,
+model, credential, source permissions and attached tools so legitimate model
+choices are not blocked by the first packet's hash or content.
 
 These options require explicit live authorization. Omitting `--live` only prints
 the parsed preview; it does not prove that the saved case passes preflight.
 Accounting-only observation has no aggregate call/token/retrieval allowance or
 wall deadline, but ordinary provider limits, per-response configuration, source
 permissions and first-error inspection stops still apply. Finite continuation
-keeps its cumulative caps and a finite phase deadline. Neither mode permits an
-account or model switch, and a stopped case cannot change modes on resume.
+keeps its cumulative caps and a finite phase deadline. Accounting-only
+observation does not support credential failover. Neither mode changes the model
+or original request identity, and a stopped case cannot change modes on resume.
+When both verified credential lanes for pending model work have confirmed daily
+exhaustion, the finite controller saves a controlled stop instead of repeatedly
+probing either lane.
 
 The source case stays unchanged. The controller verifies its hashes, copies its
 closed state into the fresh output, freezes current code and the normal catalog,
-and enables only the selected private run/profile. Shutdown disables the private
-profile and records whether callbacks remain. Original root profile settings are
-checked for preservation.
+and enables only the selected private run/profile, or both run-scoped profiles
+under explicit failover opt-in. Resume checks the saved transition order, exact
+daily-limit receipt and per-call credential binding. Earlier uncertain-use
+reservations remain charged to their original phase and are never replayed.
+Shutdown disables the private profiles and records whether callbacks remain.
+Original root profile settings are checked for preservation.
 
 When inspecting a closed case whose exact file tree is pinned, open a byte copy
 of its SQLite files, including any existing WAL, and verify the original hashes
@@ -200,7 +227,14 @@ and explicit review before calling a run qualified.
 The runner tests use injected transports. They exercise copied-state 413
 continuation, recognized tool-error follow-up recovery, observed daily-limit
 waiting, unchanged parent records, unsafe-source rejection and cumulative report
-loading. They do not spend provider tokens or establish natural model behavior.
+loading. The failover tests also exercise a copied daily-limit continuation and
+check that prior calls retain their original credential. They do not spend
+provider tokens or establish natural model behavior.
+
+An injected-transport rehearsal that keeps `execution_mode="live"` must override
+`freeze(..., share_provider_limits=False)` and use a private copy of any verified
+baseline provider-limit cache. Synthetic responses must not write observations
+into the shared live cache, even when the model HTTP call itself is intercepted.
 
 ```sh
 .venv/bin/python -m pytest -q tests/benchmarks/test_search_agent_runner.py \

@@ -28,6 +28,7 @@ from ora.models.token_estimate import (
     QWEN_SURROGATE_BASIS,
     QWEN_TEMPLATE_BASIS,
     QWEN_TEMPLATE_LOW_BASIS,
+    QWEN_TEMPLATE_NONE_BASIS,
     estimate_context_tokens,
     estimate_request_tokens,
 )
@@ -272,7 +273,7 @@ class AgentBudget:
                 elif packet.get("model") == VISION_MODEL:
                     if (not self.allow_qwen_text or native or type(cap) is not int
                             or not 1 <= cap <= 16384 or packet.get("stream") is not False
-                            or packet.get("reasoning_effort") not in {"medium", "low"}
+                            or packet.get("reasoning_effort") not in {"medium", "low", "none"}
                             or packet.get("reasoning_format") != "parsed"
                             or "include_reasoning" in packet):
                         self.stop("model_request_mismatch")
@@ -287,6 +288,7 @@ class AgentBudget:
                         estimate = estimate_request_tokens(raw)
                         if (estimate.basis not in {
                             QWEN_TEMPLATE_BASIS, QWEN_TEMPLATE_LOW_BASIS,
+                            QWEN_TEMPLATE_NONE_BASIS,
                             QWEN_SURROGATE_BASIS,
                         }
                                 or estimate.fallback_reason == "qwen_template_unsupported_shape"):
@@ -350,6 +352,7 @@ class AgentBudget:
         raise BudgetStop("uncertain_transport") from None
 
     def open(self, original_open, opener, fullurl, data=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+             *, pre_http_guard: Callable[[urllib.request.Request | None], None] | None = None,
              **kwargs):
         """Wrap one HTTP exchange; the caller preserves original urllib handling."""
         with self._mutex:
@@ -384,6 +387,27 @@ class AgentBudget:
                 entry = self._reserve(kind, body, native)
             except BudgetStop as exc:
                 raise BudgetAdmissionStop(exc.reason) from None
+            if kind == "model" and pre_http_guard is not None:
+                try:
+                    pre_http_guard(request)
+                except Exception:
+                    # This callback runs before original_open, so even a plain
+                    # assertion is a certified local stop. Never infer the same
+                    # thing from an exception raised inside the opener.
+                    entry.update(
+                        state="pre_http_no_effect", ended_at=self.clock(),
+                        actual_tokens=0,
+                        no_effect_receipt={
+                            "schema": "ora.private_pre_http_no_effect.v1",
+                            "request_sha256": entry["request_sha256"],
+                            "opener_entered": False,
+                            "released_reservation_tokens": entry["planned_tokens"],
+                        },
+                    )
+                    self.data["planned_tokens"] -= entry["planned_tokens"]
+                    self.data["stop_reason"] = "pre_http_no_effect"
+                    self._save()
+                    raise BudgetAdmissionStop("pre_http_no_effect") from None
             stage = "opening"
             try:
                 result = original_open(opener, fullurl, data=data, timeout=timeout, **kwargs)

@@ -1,6 +1,7 @@
 """Current scope and saved reading choices survive a normal model handoff."""
 
 import json
+import time
 from dataclasses import replace
 
 import pytest
@@ -252,3 +253,138 @@ def test_saved_text_search_navigation_and_full_saved_page(tmp_path, monkeypatch)
             host.session.load(ref(nav_intent), for_dispatch=True)
     finally:
         host.close()
+
+
+def test_two_distant_saved_search_routes_reach_request_after_restart(tmp_path, monkeypatch):
+    source = ("Section 004: EARLY_SYNTHETIC_RESULT.\n"
+              + "Unrelated synthetic material. " * 800
+              + "\nAppendix Section 117: LATE_SYNTHETIC_QUALIFICATION.")
+    calls = []
+
+    def first_model(request, *, timeout):
+        calls.append(json.loads(request.data))
+        step = len(calls)
+        if step == 1:
+            return tool("search_saved_passages", {"query": "Section 004"}, step)
+        if step == 2:
+            return tool("select_working_sources", {
+                "expected_version": 999, "source_refs": [],
+            }, step)
+        if step == 3:
+            return tool("search_saved_passages", {"query": "Appendix Section 117"}, step)
+        raise AssertionError("Fourth request must be prepared after restart")
+
+    host = service(tmp_path, monkeypatch, first_model)
+    try:
+        started = host.start(LiveStartRequest(
+            request_id="two-saved-search-routes", question="Compare Section 004 and Section 117.",
+            evidence_text=source, agent_ids=["agent-synthesis"],
+        ))
+        control = host._control(started.run_id, "agent-synthesis")
+        copy_ref = control["body"]["source_refs"][0]
+        host._update_control(control, input_budget={
+            "observed_limit_tokens": 8000, "target_fraction": 1.0,
+        })
+        for _ in range(300):
+            control = host._control(started.run_id, "agent-synthesis")
+            if len(calls) == 3 and control["body"]["phase"] == "ready_model":
+                break
+            host._drive_run(host._run(started.run_id))
+            time.sleep(0.005)
+        else:
+            pytest.fail("Three saved tool turns did not reach a restartable model boundary")
+        assert len(control["body"]["tool_turn_refs"]) == 3
+        invalid = host.store.get("context_tool_result",
+            f"tool-result:{control['body']['tool_turn_refs'][1]['id']}")
+        assert invalid is not None
+        turns = control["body"]["tool_turn_refs"]
+        long_control = {**control, "body": {
+            **control["body"], "tool_turn_refs": [turns[0], *([turns[1]] * 65), turns[2]],
+        }}
+        assert len(long_control["body"]["tool_turn_refs"]) > 64
+        routes = host.context._saved_passage_navigations(
+            long_control, mission_id=control["body"]["mission_id"],
+            actor_id=control["body"]["actor_id"], task_id=control["body"]["task_id"],
+        )
+        assert [route["query"] for route in routes] == [
+            "Appendix Section 117", "Section 004",
+        ]
+    finally:
+        host.close()
+
+    sent = []
+
+    def after_restart(request, *, timeout):
+        packet = json.loads(request.data)
+        sent.append(packet)
+        index = next(json.loads(message["content"])
+                     for message in packet["messages"]
+                     if message.get("role") == "user"
+                     and '"latest_saved_passage_navigation"' in message.get("content", ""))
+        latest = index["latest_saved_passage_navigation"]
+        prior = index["recent_saved_passage_navigation"]
+        assert latest["query"] == "Appendix Section 117"
+        assert len(prior) == 1 and prior[0]["query"] == "Section 004"
+        routes = [prior[0], latest]
+        offsets = [item["read_choices_from_saved_result"][0]["read"]["char_offset"]
+                   for item in routes]
+        assert offsets[0] < offsets[1]
+        assert all(item["read_choices_from_saved_result"][0]["read"]["source_id"]
+                   == copy_ref["id"] for item in routes)
+        assert all(item["read_full_saved_listing"]["tool"] == "read_tool_result"
+                   for item in routes)
+        assert "read_tool_result" in {
+            item["function"]["name"] for item in packet["tools"]
+        }
+        return answer("Saved routes reached the restarted request.", 4)
+
+    reopened = service(tmp_path, monkeypatch, after_restart)
+    try:
+        drain(reopened, started.run_id, limit=20)
+        assert len(sent) == 1
+        intent = next(item for item in reopened.store.records("model_request_intent")
+                      if b'recent_saved_passage_navigation' in reopened.store.read_blob(
+                          item["body"]["blob"]["sha256"]))
+        assert copy_ref in intent["body"]["context_source_dependency_refs"]
+        assert reopened.session.load(ref(intent), for_dispatch=True)
+        original = reopened.store.get(**copy_ref)
+        old_use = reopened.store.resolve(
+            "source_use.copy", f"{copy_ref['id']}:{copy_ref['version']}",
+        )
+
+        def newer_permitted_version(tx):
+            latest = tx.put("source_copy", copy_ref["id"], original["body"],
+                            expected_version=copy_ref["version"])
+            policy = tx.put("source_use", "newer-search-route-use", {
+                **old_use["body"], "copy_ref": ref(latest),
+            })
+            tx.bind("source_use.copy", f"{latest['id']}:{latest['version']}",
+                    "source_use", policy["id"])
+            return ref(latest)
+
+        latest_ref = reopened.store.transact(
+            "newer-permitted-search-copy", {}, newer_permitted_version,
+            mission_id=reopened._run(started.run_id)["body"]["mission_id"],
+        )
+        assert latest_ref != copy_ref
+        assert reopened.session.load(ref(intent), for_dispatch=True)
+        control = reopened._control(started.run_id, "agent-synthesis")
+        assert reopened.context._saved_passage_navigation(
+            control, mission_id=control["body"]["mission_id"],
+            actor_id=control["body"]["actor_id"], task_id=control["body"]["task_id"],
+        )["query"] == "Appendix Section 117"
+        use = reopened.store.resolve("source_use.copy", f"{copy_ref['id']}:{copy_ref['version']}")
+        reopened.store.transact("revoke-two-search-routes", {}, lambda tx: ref(tx.put(
+            "source_use", use["id"],
+            {**use["body"], "policy_status": "revoked"},
+            expected_version=use["version"],
+        )), mission_id=reopened._run(started.run_id)["body"]["mission_id"])
+        with pytest.raises(SessionError, match="source dependency|model-use grant"):
+            reopened.session.load(ref(intent), for_dispatch=True)
+        control = reopened._control(started.run_id, "agent-synthesis")
+        assert reopened.context._saved_passage_navigation(
+            control, mission_id=control["body"]["mission_id"],
+            actor_id=control["body"]["actor_id"], task_id=control["body"]["task_id"],
+        ) is None
+    finally:
+        reopened.close()

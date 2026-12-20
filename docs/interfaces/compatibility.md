@@ -13,10 +13,16 @@ contingency-table, paired-value, correlation, multiple-testing, descriptive and
 batch-conversion contracts. Source permissions and exact replay checks still
 apply. See [agent analysis](../development/agent-analysis.md).
 
-`LiveStartRequest.agentModels` is optional and is omitted from the historical
-request fingerprint when absent. New missions pin a complete alias-to-model
-catalog with `agent_model_binding_version=1`, including default choices;
-follow-ups inherit those bindings. Older runs keep their recorded selection.
+`LiveStartRequest.agentModels` and `agentObjectives` are optional. Absent
+choices, empty objectives, false `actorRoutes` and unset per-agent credential
+and provider overrides preserve the historical request fingerprint.
+Objectives apply only to starting agents. Ordinary starts pin the version 1
+alias-to-model catalog. Explicit actor routes, an OpenRouter override or
+starting Baxt or Neat selects `agent_model_binding_version=2`, which also
+pins the provider, endpoint, credential profile and quota domain. Follow-ups
+inherit the saved bindings. Older runs keep their recorded selection.
+See [local model routes](../development/stage4-local.md) for compatible
+model settings and the distinction between an alias and its provider.
 Reusing a request ID with changed choices is a conflict. Older strict hosts or
 clients need a matched update to use the added field; this is not negotiated
 mixed-version compatibility. See [mixed models](../development/mixed-models.md).

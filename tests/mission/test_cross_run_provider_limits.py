@@ -19,6 +19,7 @@ from ora.coordination.board import ref
 from ora.mission import MissionService
 from ora.mission.service import RATE_INPUT_HEADROOM_FRACTION
 from ora.models import GroqSelectedAdapter
+from ora.models.router import SelectedModelAdapter
 from ora.models.token_estimate import estimate_request_tokens
 from tests.mission.test_service import ROOT, answer, drain, two_supplied_sources
 
@@ -33,7 +34,10 @@ def _project(tmp_path):
 
 @pytest.mark.parametrize("source_count", [1, 2])
 @pytest.mark.parametrize("profile", ["primary", "backup"])
-def test_captured_limit_reaches_first_request_in_an_isolated_next_case(tmp_path, monkeypatch, profile, source_count):
+@pytest.mark.parametrize("observed_limit", [8000, 16000])
+def test_captured_limit_reaches_first_request_in_an_isolated_next_case(
+    tmp_path, monkeypatch, profile, source_count, observed_limit,
+):
     project = _project(tmp_path)
     monkeypatch.setenv("GROQ_API_KEY", "synthetic-token")
     monkeypatch.setenv("GROQ_API_KEY_BACKUP", "synthetic-token-backup")
@@ -42,11 +46,15 @@ def test_captured_limit_reaches_first_request_in_an_isolated_next_case(tmp_path,
     def transport(request, *, timeout):
         packets.append(bytes(request.data))
         response = answer("Synthetic transport observation, not a scientific result.", len(packets))
-        response.headers = {"x-ratelimit-limit-tokens": "8000"}
+        response.headers = {"x-ratelimit-limit-tokens": str(observed_limit)}
         return response
 
-    monkeypatch.setattr(session_module, "GroqSelectedAdapter", lambda root:
-                        GroqSelectedAdapter(root, transport=transport))
+    def selected_adapter(root):
+        adapter = SelectedModelAdapter(root)
+        adapter.groq = GroqSelectedAdapter(root, transport=transport)
+        return adapter
+
+    monkeypatch.setattr(session_module, "SelectedModelAdapter", selected_adapter)
     first = MissionService(project, tmp_path / "first", execution_mode="live", start_supervisor=False)
     try:
         run = first.start(LiveStartRequest(
@@ -90,7 +98,8 @@ def test_captured_limit_reaches_first_request_in_an_isolated_next_case(tmp_path,
         assert second.store.records("provider_limit_observation")[0]["version"] == 1
         assert evidence["body"]["scope"]["credential_profile"] == profile
         assert evidence["body"]["source_state_path"] == str((tmp_path / "first").resolve())
-        assert budget["observed_account_limit"] == 8000
+        assert budget["observed_account_limit"] == observed_limit
+        assert budget["preview_admission_target_tokens"] <= observed_limit
         assert budget["request_token_estimate"]["tokens"] == estimate_request_tokens(raw).tokens
         assert budget["exact_complete_request_sha256"] == hashlib.sha256(raw).hexdigest()
         assert len(intent["body"]["source_refs"]) == source_count
@@ -385,7 +394,7 @@ def test_confirmed_413_below_observed_limit_repacks_with_margin(tmp_path, monkey
     try:
         safe_target = 8000 - math.ceil(8000 * RATE_INPUT_HEADROOM_FRACTION)
         text = (
-            "Synthetic comparison with no scientific claim. " * 170
+            "Synthetic comparison with no scientific claim. " * 25
             + "Synthetic protocol note: check the comparator arm, assessment time point, "
             "outcome scale, group sizes, and uncertainty interval as separate fields. "
             "A follow-up observation cannot be counted as a new trial without checking "

@@ -21,6 +21,14 @@ mission closure is a separate transaction checking accepted contributions,
 explicitly required tasks, peer obligations, and open optional controls. An empty ready
 queue is a wait, not completion.
 
+An incoming question can be answered with `peer_turn` and `report.kind=reply`
+while keeping the task open. The same turn can include an independent follow-up
+request. `publish_result` with `answer_request_id` links an accepted final
+publication to the incoming question and can finish the task. The current input
+distinguishes incoming and outgoing requests and shows the applicable reply
+routes when they fit. For an outgoing request, the requester reviews the
+actual reply against the original question and checked source material.
+
 For `navigate_venue`, submission also saves a task-scoped local operation
 reference with the original model response, tool-call ID and arguments hash,
 attempt, configuration and executor work. This happens before the existing

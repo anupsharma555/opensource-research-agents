@@ -179,14 +179,16 @@ def test_answered_outgoing_id_guides_requester_to_review_without_publishing(
             "deliver-outgoing-review", mission_id=mission_id,
             message_id="message-outgoing-review",
         )
-        fixture_report = host.store.transact(
-            "answer-fixture-report", {}, lambda tx: tx.put(
-                "report", "answer-fixture-report", {
-                    "mission_id": mission_id, "title": "Prior peer answer",
-                    "body": "A limited synthetic answer.",
-                    "citations": [], "limitations": ["Synthetic fixture"],
-                }), mission_id=mission_id,
-        )
+        # Give the synthetic answer ordinary producer/context lineage. A raw
+        # report record is not review material in a model request.
+        assert host._schedule_model(mxra)
+        mxra = host._control(run.run_id, "agent-critique")
+        work = host._work_for(mxra)
+        spec = host.executor._spec_from(work)
+        fixture_report = host.store.get(**host._report(spec, {
+            "title": "Prior peer answer", "text": "A limited synthetic answer.",
+            "citations": [], "limitations": ["Synthetic fixture"],
+        }))
         saved = host.mailbox.record_answer(
             "answer-outgoing-review", mission_id=mission_id,
             request_id=request_id, answer_id=answer_id,

@@ -109,12 +109,14 @@ class PreparedCall:
     request_sha256: str
     credential_profile: str = "primary"
     quota_domain: str = "groq-selected"
+    provider: str = "groq"
+    endpoint: str = URL
 
     def manifest(self) -> dict[str, Any]:
         return {
             "call_id": self.call_id, "attempt_id": self.attempt_id,
             "parent_call_id": self.parent_call_id, "task_category": self.task_category,
-            "phase": self.phase, "provider": "groq", "endpoint": URL,
+            "phase": self.phase, "provider": self.provider, "endpoint": self.endpoint,
             "model_id": self.body["model"],
             "configuration_id": self.configuration_id,
             "configuration_sha256": self.configuration_sha256,
@@ -210,8 +212,14 @@ def _function_call(raw: Any) -> dict[str, Any]:
         raise ModelPreflightError("tool call arguments are incomplete or malformed") from exc
     if not isinstance(parsed, dict):
         raise ModelPreflightError("tool call arguments must be a JSON object")
-    return {"id": raw["id"], "type": "function",
-            "function": {"name": function["name"], "arguments": arguments}}
+    result = {"id": raw["id"], "type": "function",
+              "function": {"name": function["name"], "arguments": arguments}}
+    signature = raw.get("gemini_thought_signature")
+    if signature is not None:
+        if not isinstance(signature, str) or not signature:
+            raise ModelPreflightError("Gemini thought signature must be nonempty text")
+        result["gemini_thought_signature"] = signature
+    return result
 
 
 _MISSING_TOOL_NAME = re.compile(
@@ -244,6 +252,49 @@ _MALFORMED_TOOL_GENERATION_MESSAGE = (
     "Failed to call a function. Please adjust your prompt. See 'failed_generation' "
     "for more details."
 )
+
+_SCOPE_COMPLETION_SHAPE_ERROR = re.compile(
+    r"(?:tool call validation failed: )?tool call validation failed: "
+    r"parameters for tool publish_result did not match schema: errors: "
+    r"\[`/scope_completion`: missing properties: 'decisions', "
+    r"`/scope_completion`: additionalProperties 'status' not allowed\]$",
+    re.IGNORECASE,
+)
+
+
+def is_scope_completion_shape_rejection(
+    tools: list[dict[str, Any]], error: dict[str, Any] | None,
+) -> bool:
+    """Recognize one nested Groq rejection against the exact sent tool schema."""
+    if (not isinstance(error, dict)
+            or error.get("type") != "invalid_request_error"
+            or error.get("code") != "tool_use_failed"
+            or not isinstance(error.get("message"), str)
+            or _SCOPE_COMPLETION_SHAPE_ERROR.fullmatch(error["message"]) is None):
+        return False
+    matching = [item["function"] for item in tools
+                if isinstance(item, dict) and item.get("type") == "function"
+                and isinstance(item.get("function"), dict)
+                and item["function"].get("name") == "publish_result"]
+    if len(matching) != 1:
+        return False
+    parameters = matching[0].get("parameters")
+    scope = (parameters.get("properties", {}).get("scope_completion")
+             if isinstance(parameters, dict) else None)
+    properties = scope.get("properties") if isinstance(scope, dict) else None
+    required = scope.get("required") if isinstance(scope, dict) else None
+    return bool(
+        isinstance(scope, dict)
+        and set(scope.get("type", [])) == {"object", "null"}
+        and scope.get("additionalProperties") is False
+        and isinstance(required, list) and set(required) == {"reason", "decisions"}
+        and isinstance(properties, dict)
+        and isinstance(properties.get("reason"), dict)
+        and properties["reason"].get("type") == "string"
+        and isinstance(properties.get("decisions"), dict)
+        and properties["decisions"].get("type") == "array"
+        and "status" not in properties
+    )
 
 
 def is_malformed_tool_generation_rejection(error: dict[str, Any] | None) -> bool:
@@ -602,6 +653,11 @@ class GroqSelectedAdapter:
             source_lines.append(line)
         qwen = configuration.model_id == QWEN_MODEL
         cleaned = _messages(messages, replay_reasoning=not qwen, qwen=qwen)
+        if any(
+            call.get("gemini_thought_signature")
+            for message in cleaned for call in message.get("tool_calls", [])
+        ):
+            raise ModelPreflightError("Gemini tool history cannot be sent to Groq")
         # Caller messages may contain ordinary task text, but explicit denied source
         # copies are rejected above regardless of whether their route was direct/peer/cache.
         body: dict[str, Any] = {

@@ -4,11 +4,64 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
+from ora.contracts.models import LiveStartRequest
 from ora.coordination.board import ref
 from ora.evidence import read_source_window
+from ora.models.profiles import QWEN_MODEL
 from ora.models.token_estimate import estimate_request_tokens
 from tests.mission.test_selected_window_admission import _saved_tool_request
+from tests.mission.test_service import service
 from tests.mission.test_source_rich_preparation import _three_source_host
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-oss-120b", QWEN_MODEL])
+def test_first_supplied_source_turn_can_send_question_without_capability_roundtrip(
+    tmp_path, monkeypatch, model,
+):
+    def no_transport(*_args, **_kwargs):
+        raise AssertionError("Preparing an attached peer tool must not dispatch")
+
+    host = service(tmp_path, monkeypatch, no_transport)
+    text = "Synthetic trial: both groups improved; early numerical scores were not reported."
+    try:
+        run = host.start(LiveStartRequest(
+            request_id="first-source-peer-fit",
+            question="Prepare a source-based note with an independent peer check.",
+            evidence_text=text,
+            agent_ids=["agent-synthesis", "agent-critique"],
+            agent_models={alias: {"model": model, "reasoning_effort": "medium",
+                                  "max_completion_tokens": 960}
+                          for alias in ("agent-synthesis", "agent-critique")},
+        ))
+        control = host._control(run.run_id, "agent-critique")
+        host._update_control(control, input_budget={
+            "basis": "qualification_imposed_limit", "observed_limit_tokens": 7800,
+            "target_fraction": 1.0,
+        })
+        assert host._prepare_model(
+            host._control(run.run_id, "agent-critique"), defer_core_tools=True,
+        )
+        control = host._control(run.run_id, "agent-critique")
+        call = host.store.get(**control["body"]["call_ref"])
+        intent = host.store.get("model_request_intent",
+                                f"model-intent:{call['id']}:{call['version']}")
+        raw = host.store.read_blob(intent["body"]["blob"]["sha256"])
+        packet = json.loads(raw)
+        names = {item["function"]["name"] for item in packet["tools"]}
+        assert "peer_request" in names
+        assert text in raw.decode()
+        assert estimate_request_tokens(raw).tokens <= 7800
+        assert names == set(call["body"]["exposed_tools"])
+        assert host.session.load(ref(intent), for_dispatch=True).request.request_sha256 == (
+            intent["body"]["request_sha256"]
+        )
+        assert not host.store.records("mission_capability_selection")
+        assert not host.store.records("mail_request")
+        assert not host.store.records("model_dispatch_attempt")
+    finally:
+        host.close()
 
 
 def _start(tmp_path, monkeypatch):
@@ -121,11 +174,14 @@ def test_two_sources_keep_text_and_requestable_peer_route(tmp_path, monkeypatch)
         _read(host, run, sources[0], 1)
         _next(host, run)
         _read(host, run, sources[1], 2)
-        _call, intent, raw, packet, budget, cards, packets = _next(host, run)
-        assert {item["function"]["name"] for item in packet["tools"]} == {
+        call, intent, raw, packet, budget, cards, packets = _next(host, run)
+        attached = {item["function"]["name"] for item in packet["tools"]}
+        assert attached == set(call["body"]["exposed_tools"])
+        assert {
             "discover_capabilities", "request_capability", "publish_result",
             "read_source_window",
-        }
+        } <= attached
+        assert "peer_request" not in attached
         assert {item["id"] for item in packets} == {sources[0]["id"], sources[1]["id"]}
         assert all(any(text in item["text"] for item in packets) for text in texts[:2])
         assert len(next(item for item in cards if item.get("authority")

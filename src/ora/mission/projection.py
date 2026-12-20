@@ -554,7 +554,12 @@ def build_snapshot(
             tuple(item["copyReference"][key] for key in ("kind", "id", "version")): item
             for item in parent["body"]["inspection"]["sources"]
         }
-        initial_refs = body.get("source_refs", [])
+        initial_run = store.get("mission_run", run["id"], 1)
+        if (initial_run is None
+                or initial_run["body"].get("parent_snapshot_id") != parent_snapshot_id
+                or initial_run["body"].get("mission_id") != mission_id):
+            raise StateError("Follow-up source lineage needs its initial run")
+        initial_refs = initial_run["body"].get("source_refs", [])
         for item in source_provenance:
             if item["copyReference"] not in initial_refs:
                 continue

@@ -110,8 +110,9 @@ research workspace.
 ### Start model-backed research
 
 Follow the [local research guide](docs/development/stage4-local.md) to configure
-the selected provider and launch the host. The current text research adapter
-uses Groq's `openai/gpt-oss-120b`. The guide covers credentials, saved workspaces,
+the selected provider and launch the host. Sage uses Groq GPT-OSS by default;
+new actor-pinned missions can also route Mxra to Groq Qwen, optional Baxt to
+native Gemini, and Neat to OpenRouter GPT-OSS. The guide covers credentials, saved workspaces,
 peer selection, follow-ups, and browser or native connections.
 
 ## Architecture at a glance

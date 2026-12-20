@@ -2,7 +2,7 @@
 name: os-eval-testing
 description: Design and progressively execute realistic research-agent evaluations in OpenSource Research Agents, using natural-language tasks across selected context, evidence, tool, recovery and collaboration conditions. Use to create or compare eval cases, select the next useful test, or diagnose an evaluation; not for routine unit checks alone or claiming scientific validity from a harness pass.
 metadata:
-  version: 0.1.10
+  version: 0.1.15
 ---
 
 # Progressive research-agent evaluations
@@ -69,6 +69,22 @@ Keep three surfaces separate:
 - **Withheld review:** expected support, counterevidence, unacceptable claims
   and outcomes. Never put this rubric or future evidence into worker input.
 
+When a controller stages optional work, record whether it starts ready, waiting,
+or deferred and why. A human saying that work *can be left for later* does not
+by itself justify making it immediately runnable solely to provoke a deferral
+tool call. Distinguish a model-chosen deferral from one staged by the evaluator;
+only a saved decision or state effect demonstrates deferral. After repeated live
+misses on the same staged condition, inspect that setup before rerunning it.
+
+Copy the current acceptance check into the evaluator-only plan and identify its
+necessary observable behaviors before designing or scoring a case. Do not add a
+required tool, record type, separately saved final version, whole-mission
+completion, or flawless unrelated answer when the check does not require it.
+An alternative saved artifact can satisfy a semantic condition if its source
+lineage, permission, later model delivery and actual use meet that condition;
+its title or existence alone cannot. Record answer defects separately, while
+explaining when a defect directly prevents the check's required supported action.
+
 Choose only conditions needed for the question: ordinary context versus
 compaction, small versus large results, optional skills available versus an
 appropriate baseline, source access changes, interruption/restart, contradictory
@@ -86,6 +102,17 @@ a green result. Revise an uninformative case without leaking its answer.
 
 1. Reuse current relevant offline evidence. Check new harness/staging logic with
    injected transport before any real request; no need to repeat unrelated suites.
+   Compare a private controller's guards with the actual serialized request and
+   legitimate compact alternatives. Hard-block only authorization and safety
+   invariants such as selected model/profile, source permission, allowance,
+   frozen runtime and verified request fit. Record peer delivery, reader choice
+   and source-navigation variants for post-run scoring; do not reject a live
+   request merely because it lacks an evaluator-expected preview or optional
+   metadata field. A controller stop before HTTP is a harness outcome, not an
+   agent failure or evidence that the provider rejected the request.
+   Pass private packet checks through `run_case(pre_http_guard=...)` before the
+   HTTP opener. A check raised inside a wrapped opener leaves its external effect
+   uncertain. Preserve sealed old controllers and use a fresh corrected case.
 2. Select one natural task that can resolve the most important remaining gap.
    State what live execution adds beyond the existing offline evidence.
 3. Use existing live authorization and its aggregate token budget. A token budget
@@ -97,6 +124,8 @@ a green result. Revise an uninformative case without leaking its answer.
    without another approval question; respect existing explicit ceilings, the
    selected provider/profile and the authorized scope. Count every attempted call and respect provider
    request limits, but distinguish an estimated call count from a stopping rule.
+   Use the [saved-run token estimate](references/runtime-and-receipts.md#estimate-a-token-ceiling-from-saved-runs)
+   to size headroom for a new milestone or a saved continuation.
    Explain each planned call's purpose where predictable; autonomous paths have
    estimates, not guaranteed counts. Verify that the runner enforces the chosen
    budget mode before dispatch.
@@ -114,6 +143,12 @@ a green result. Revise an uninformative case without leaking its answer.
 5. Distinguish an agent failure from a harness defect, invalid comparison,
    capability not exercised, external quota limit, or inconclusive observation.
    Do not penalize useful alternative behavior solely for differing from a script.
+   For a missed tool or step, identify the first failing stage: the model did
+   not select the needed action, selected a route but supplied the wrong kind
+   of ID or version, failed to use corrective tool feedback, or the host failed
+   to execute or retain an otherwise valid action. Check the actual sent tool
+   schema and controller-staged task state before assigning the cause. A clearer
+   argument description cannot by itself prove that the model will choose the tool.
 
 For live execution, read [runtime and receipts](references/runtime-and-receipts.md).
 Use a fresh private backend workspace when backend testing is requested. Do not
@@ -121,6 +156,18 @@ launch Atlas or require UI acceptance for a backend-only evaluation. Inspect
 concurrent provider work and preserve existing held work. Source fixtures can
 isolate model behavior without live search; external retrieval needs its own
 authorized scope.
+
+For Neat/OpenRouter cases, use the saved `agent-neat` actor route rather than a
+Groq model-name match: Sage and Neat share the GPT-OSS slug but have separate
+provider, key, quota and packet limits. Check the exact native OpenRouter packet,
+the local 50K input/10K output/10-RPM profile, an enforceable aggregate dollar
+allowance and key spending cap before paid dispatch. The local limits do not
+establish upstream input or minute capacity. Standard routing excludes Groq but
+may choose different remaining providers; a saved generation ID can support a
+read-only provider/cost lookup within the authorized observation. Keep the
+actual served endpoint and provider-reported cost with the run. The current
+Groq-only `validate_search_agent.py` must not be reused for Neat until its
+budget and provider assumptions are explicitly extended and tested.
 
 ## Short live tests of observed failures
 
@@ -159,9 +206,10 @@ before concluding the test. This review uses saved OSRA provider output, not
 Codex's internal reasoning, and adds no research-model calls or prompt tokens.
 
 Use `$os-qualify-run` from `../os-qualify-run/SKILL.md` for the selected saved
-run's execution and evidence review, and `$os-groq-usage` from
-`../os-groq-usage/SKILL.md` for saved usage accounting. Read their instructions
-when needed; this skill does not duplicate their record readers. These companions
+run's execution and evidence review, and `$os-model-usage` from
+`../os-model-usage/SKILL.md` for separate Groq and OpenRouter period totals,
+including saved provider-reported OpenRouter cost. Read their
+instructions when needed; this skill does not duplicate their record readers. These companions
 ship with this repository; personal KBA skills are not runtime dependencies.
 
 Review actual claims against the permitted passages, including contrary evidence

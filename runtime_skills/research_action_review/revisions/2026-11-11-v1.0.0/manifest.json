@@ -1,0 +1,26 @@
+{
+  "schema": "ora.runtime_skill.v1",
+  "skill_id": "research-action-review",
+  "version": "1.0.0",
+  "instruction_only": true,
+  "purpose": "Choose evidence-seeking research actions, inspect host feedback, and adjust the next action before making supported claims.",
+  "trigger": "Use when a multi-step research task or tool feedback calls for an evidence-informed change of approach; simple supported answers may finish directly.",
+  "input_contract": "Assigned task, available host-granted capabilities, actual tool observations, permitted source evidence, and current peer or plan state.",
+  "output_contract": "Optional guidance for choosing and reviewing actions; no executable helper, native tool, plan checkpoint, or accepted research result.",
+  "failure_handling": "Treat empty, failed, stale, or conflicting results as scoped feedback; use current authorized routes, preserve limitations, and avoid invented observations or repeated ineffective actions.",
+  "required_capabilities": [],
+  "instruction_variants": {
+    "concise": {
+      "path": "runtime_skills/research_action_review/CONCISE.md",
+      "sha256": "1467ec89a1e8ce1363a328522ce76bdac0139069f2ac144fb0da4feae228c368"
+    },
+    "rich": {
+      "path": "runtime_skills/research_action_review/RICH.md",
+      "sha256": "2831d48ac2393df699897966e3e346172e89709ecc7d1acd8bdacac9de680aed"
+    }
+  },
+  "example": {
+    "path": "runtime_skills/research_action_review/example.json",
+    "sha256": "015e06456d5dac70cbfb837d4a1e38e56c8290528d67d241269e4eee0b4a3256"
+  }
+}

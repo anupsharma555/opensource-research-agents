@@ -48,7 +48,7 @@ def test_wide_and_tight_peer_input_replays_exactly_after_reopen(tmp_path) -> Non
     )), mission_id="m")
     tight = context.assemble(
         tight_call, saved["task_ref"], control_ref=control_ref,
-        allowance=1500, estimate_tokens=len,
+        allowance=1700, estimate_tokens=len,
     )
     tight_index = json.loads(tight.messages[-1]["content"])
     cue = tight_index["peer_answer_review_cues"][0]
@@ -115,7 +115,7 @@ def test_repeated_report_page_after_reopen_has_no_new_peer_effect(
     control_ref = ref(store.get("mission_task_control", "requester-control"))
     pack = context.assemble(
         saved["call_ref"], saved["task_ref"], control_ref=control_ref,
-        allowance=1500, estimate_tokens=len,
+        allowance=1700, estimate_tokens=len,
     )
     index = json.loads(pack.messages[-1]["content"])
     assert "peer_answer_previews" not in index

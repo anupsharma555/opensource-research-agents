@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from ora.coordination.board import ref
@@ -10,7 +12,8 @@ from ora.evidence.intake import default_exact_submitted_passage
 from ora.mission.source_context import plan_source_turn, save_working_sources
 from ora.state import StateStore
 from ora.state.store import canonical
-from tests.mission.test_peer_answer_preview import _fixture
+from tests.mission.test_context import bind_no_source_pack
+from tests.mission.test_peer_answer_preview import _fixture, _pack
 from tests.mission.test_requested_window_recovery import _two_copy_read
 from tests.mission.test_selected_window_admission import _saved_tool_request
 from tests.mission.test_service import service
@@ -269,6 +272,148 @@ def test_richer_source_packet_needs_usable_pending_peer_answer(tmp_path, monkeyp
         assert host._pending_peer_input_preserved(control, {
             **fit, "peer_answer_inline_refs": (canonical(saved["answer_ref"]),),
         })
+    finally:
+        host.close()
+
+
+def test_compact_peer_read_route_requires_exact_question_and_current_owner(
+    tmp_path, monkeypatch,
+):
+    store = StateStore(tmp_path)
+    saved = _fixture(store)
+    host = service(tmp_path, monkeypatch, lambda *_a, **_kw: None)
+    try:
+        control = host.store.get("mission_task_control", "requester-control")
+        request = host.store.get(**saved["request_ref"])
+        answer = host.store.get(**saved["answer_ref"])
+        inclusion_id = "context:model-intent:synthetic-current:1"
+        cue = host.context._peer_answer_review_cue(
+            request, answer, mission_id="m", actor_id="requester",
+            task_id="requester-task", inclusion_id=inclusion_id,
+            control=control,
+        )
+        assert cue is not None
+        compact = {key: cue[key] for key in (
+            "request_ref", "answer_ref", "read_request", "question",
+        )}
+        fit = {
+            "peer_answer_inline_refs": (), "peer_answer_cue_views": (),
+            "peer_report_next_read_view": compact,
+            "peer_report_inclusion_id": inclusion_id,
+            "peer_answer_tool_read_messages": (),
+            "attached_tool_ids": ("request_capability",),
+            "permitted_tool_ids": ("read_context_record", "review_peer_answer"),
+            "incoming_request_view": None,
+        }
+        assert host._pending_peer_input_preserved(control, fit)
+        for changed in (
+            {**compact, "question": "A different synthetic question"},
+            {**compact, "question": None},
+            {**compact, "read_request": {
+                **compact["read_request"], "inclusion_id": "stale-inclusion",
+            }},
+            {**compact, "answer_ref": {**compact["answer_ref"], "id": "other-answer"}},
+        ):
+            assert not host._pending_peer_input_preserved(
+                control, {**fit, "peer_report_next_read_view": changed},
+            )
+        assert not host._pending_peer_input_preserved(
+            control, {**fit, "permitted_tool_ids": ("review_peer_answer",)},
+        )
+        foreign = {**control, "body": {**control["body"], "task_id": "other-task"}}
+        assert not host._compact_peer_read_preserved(foreign, request, answer, fit)
+    finally:
+        host.close()
+
+
+def test_saved_wait_feedback_uses_exact_compact_report_reader(tmp_path, monkeypatch):
+    store = StateStore(tmp_path)
+    saved = _fixture(store)
+    host = service(tmp_path, monkeypatch, lambda *_a, **_kw: None)
+    try:
+        control = host.store.get("mission_task_control", "requester-control")
+        request = host.store.get(**saved["request_ref"])
+        answer = host.store.get(**saved["answer_ref"])
+        inclusion_id = "context:model-intent:call-synthetic-wait:1"
+        cue = host.context._peer_answer_review_cue(
+            request, answer, mission_id="m", actor_id="requester",
+            task_id="requester-task", inclusion_id=inclusion_id,
+            control=control,
+        )
+        assert cue is not None
+        compact = {key: cue[key] for key in (
+            "request_ref", "answer_ref", "read_request", "question",
+        )}
+        packet = {
+            "messages": [{"role": "user", "content": canonical({
+                "authority": "current_records", "peer_report_next_read": compact,
+            })}],
+            "tools": [{"type": "function", "function": {"name": name}}
+                      for name in ("read_context_record", "review_peer_answer")],
+        }
+        raw = canonical(packet).encode()
+        blob = host.store.put_blob(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+
+        def save(tx):
+            call = tx.put("agent_call", "call-synthetic-wait", {
+                "mission_id": "m", "task_id": "requester-task",
+                "instance_id": "requester", "permitted_tools": {
+                    "read_context_record": {}, "review_peer_answer": {},
+                },
+            })
+            intent = tx.put("model_request_intent", "model-intent:call-synthetic-wait:1", {
+                "call_ref": ref(call), "blob": blob, "request_sha256": digest,
+            })
+            response = tx.put("model_response_receipt", "synthetic-wait-response", {
+                "call_ref": ref(call), "intent_ref": ref(intent),
+                "request_sha256": digest, "status": "tool_requested",
+            })
+            return tx.put("mission_task_control", control["id"], {
+                **control["body"], "call_ref": ref(call), "response_ref": ref(response),
+            }, expected_version=control["version"])
+
+        current = host.store.transact("synthetic-wait-input", {}, save, mission_id="m")
+        result = {"status": "dependency_available_for_review", "available": [{
+            "kind": "peer_request", "request_ref": ref(request),
+            "status": "awaiting_review", "answer_refs": [ref(answer)],
+        }]}
+        route = host._available_peer_wait_read_route(
+            current, current["body"]["response_ref"], result,
+        )
+        assert route is not None
+        assert route["read_request"] == compact["read_request"]
+        assert route["review_tool"] == "review_peer_answer"
+        assert "do not wait for this saved answer" in route["next_action"]
+        assert host.store.records("mission_wait_decision") == []
+    finally:
+        host.close()
+
+
+def test_full_peer_cue_accepts_readable_old_inclusion_but_rejects_stale_one(
+    tmp_path, monkeypatch,
+):
+    store = StateStore(tmp_path)
+    saved = _fixture(store, body="Long synthetic appraisal. " * 100)
+    context, pack, index = _pack(store, saved, allowance=1800)
+    inclusion = bind_no_source_pack(store, context, pack, "older-peer-report")
+    reader = index["peer_answer_review_cues"][0]["read_request"]
+    # Reuse this saved inclusion as a prior, still permitted report reader.
+    older_reader = {**reader, "inclusion_id": inclusion["id"]}
+    host = service(tmp_path, monkeypatch, lambda *_a, **_kw: None)
+    try:
+        control = host.store.get("mission_task_control", "requester-control")
+        assert host._peer_report_reader_usable(
+            control, older_reader, saved["report_ref"], "context:next-turn",
+        )
+        assert not host._peer_report_reader_usable(
+            control, {**older_reader, "inclusion_id": "missing-old-inclusion"},
+            saved["report_ref"], "context:next-turn",
+        )
+        foreign = {**control, "body": {**control["body"], "task_id": "other-task"}}
+        assert not host._peer_report_reader_usable(
+            foreign, older_reader, saved["report_ref"], "context:next-turn",
+        )
     finally:
         host.close()
 

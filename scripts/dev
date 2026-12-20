@@ -224,6 +224,7 @@ def main():
         help="Install optional OpenTelemetry export dependencies during setup",
     )
     parser.add_argument("--audit", action="store_true", help="Install the pinned Python advisory checker during setup")
+    parser.add_argument("--mcp", action="store_true", help="Install the optional Python MCP client during setup")
     parser.add_argument("--view", choices=["findings", "sources", "diagnostics"], default="sources")
     parser.add_argument("--test-app", action="store_true", help="Build a separate native test app with isolated settings")
     parser.add_argument("--with-deps", action="store_true", help="Install browser OS dependencies during browser-install (Linux CI)")
@@ -234,6 +235,8 @@ def main():
         parser.error("--observability is available only with setup")
     if args.audit and args.command != "setup":
         parser.error("--audit is available only with setup")
+    if args.mcp and args.command != "setup":
+        parser.error("--mcp is available only with setup")
     if args.test_app and args.command != "desktop":
         parser.error("--test-app is available only with desktop")
     if args.with_deps and args.command != "browser-install":
@@ -249,6 +252,8 @@ def main():
                 command.extend(["--extra", "observability"])
             if args.audit:
                 command.extend(["--group", "audit"])
+            if args.mcp:
+                command.extend(["--extra", "mcp"])
             if args.offline:
                 command.append("--offline")
             run(command)

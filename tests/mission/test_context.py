@@ -20,7 +20,9 @@ from tests.models.test_session import select as select_saved_copy
 from tests.models.test_session import setup as model_session_fixture
 
 
-def fixture(store: StateStore) -> tuple[dict, dict]:
+def fixture(store: StateStore, *, provider: str = "groq",
+            exposed_tools: tuple[str, ...] = (),
+            permitted_tools: tuple[str, ...] = ()) -> tuple[dict, dict]:
     def save(tx):
         peer = tx.put("agent_instance", "peer", {"mission_id": "m"})
         sender = tx.put("agent_instance", "sender", {"mission_id": "m"})
@@ -39,7 +41,7 @@ def fixture(store: StateStore) -> tuple[dict, dict]:
         body = {
             "mission_id": "m",
             "instance_id": "peer",
-            "provider": "groq",
+            "provider": provider,
             "endpoint": "https://example.invalid",
             "model_id": "selected-model",
             "settings": {"max_completion_tokens": 100},
@@ -57,11 +59,14 @@ def fixture(store: StateStore) -> tuple[dict, dict]:
                 "task_id": "task",
                 "configuration_id": "config",
                 "configuration_sha256": body["configuration_sha256"],
-                "provider": "groq",
+                "provider": provider,
                 "endpoint": body["endpoint"],
                 "model_id": "selected-model",
                 "settings": body["settings"],
                 "reasoning_settings": body["reasoning_settings"],
+                **({"exposed_tools": list(exposed_tools),
+                    "permitted_tools": list(permitted_tools)}
+                   if exposed_tools or permitted_tools else {}),
             },
         )
         return {
@@ -2398,6 +2403,10 @@ def test_replaced_window_keeps_saved_coverage_distinct_from_current_input(tmp_pa
     }]
     assert view["extracted_text_coverage"]["status"] == "complete_extracted_text"
     assert view["extracted_text_coverage"]["covered_chars"] == 2661
+    assert view["extracted_text_coverage"]["basis"] == (
+        "stored_checked_not_model_input_or_reading"
+    )
+    assert "selected_input_coverage" in view["coverage_boundary"]
     selected = view["selected_input_coverage"]
     assert selected["status"] == "incomplete_extracted_text"
     assert (selected["covered_chars"], selected["total_chars"]) == (1061, 2661)
@@ -2417,6 +2426,9 @@ def test_replaced_window_keeps_saved_coverage_distinct_from_current_input(tmp_pa
     assert "source_progress" not in tight_index
     required_scope = tight_index["source_retrieval"][0]["selected_input_scope"]
     assert (required_scope["covered_chars"], required_scope["total_chars"]) == (1061, 2661)
+    assert required_scope["saved_read_status_scope"] == (
+        "stored_checked_not_model_reading"
+    )
     assert required_scope["first_omitted_cursor"] == {"block_offset": 0, "char_offset": 0}
     assert "whole-source absence" in tight_index["source_retrieval"][0][
         "absence_claim_scope"
@@ -2440,6 +2452,74 @@ def test_replaced_window_keeps_saved_coverage_distinct_from_current_input(tmp_pa
     assert "Simple randomisation" in checked_model_text(
         library, copy_ref, [first_ref, tail_ref]
     )["text"]
+
+
+def test_openrouter_rolling_summary_cue_tracks_saved_windows_and_input_pressure(tmp_path) -> None:
+    text = "DOI: 10.1234/coverage. " + "A" * 3777
+    library, saved = checked_copy(tmp_path, text.encode(), selected=[])
+    store = library.store
+    call, task = fixture(
+        store, provider="openrouter", exposed_tools=("request_capability",),
+        permitted_tools=("request_capability", "compact_conversation"),
+    )
+    copy_ref = saved["copy_ref"]
+    first = read_source_window(
+        library, "rolling-first", copy_ref, block_offset=0, char_offset=0,
+        block_limit=1, char_limit=1900,
+    )
+    second = read_source_window(
+        library, "rolling-second", copy_ref, block_offset=0, char_offset=1900,
+        block_limit=1, char_limit=1900,
+    )
+    first_ref, second_ref = first["passage_refs"][0], second["passage_refs"][0]
+
+    def save_control(tx):
+        run = tx.put("mission_run", "rolling-run", {
+            "mission_id": "m", "question": "Compare the checked windows",
+            "scope": "Retained text", "source_refs": [copy_ref],
+        })
+        control = tx.put("mission_task_control", "rolling-control", {
+            "mission_id": "m", "run_id": run["id"], "actor_id": "peer",
+            "task_id": "task", "source_refs": [copy_ref],
+            "read_window_refs": [first["window_ref"], second["window_ref"]],
+            "selected_passage_refs": {copy_ref["id"]: [second_ref]},
+        })
+        return ref(control)
+
+    control_ref = store.transact("rolling-control", {}, save_control, mission_id="m")
+    context = WorkingContext(store)
+    def estimate(value):
+        return (len(value) * 5 + 15) // 16
+    selected_second = [{"copy_ref": copy_ref, "passage_refs": [second_ref]}]
+    omitted = context.assemble(
+        call, task, source_refs=[copy_ref], control_ref=control_ref,
+        selected_source_inputs=selected_second, allowance=20000,
+        estimate_tokens=estimate,
+    )
+    cue = json.loads(omitted.messages[-1]["content"])["rolling_context"]
+    assert cue["trigger"] == "older_source_text_outside_current_input"
+    assert cue["saved_checked_window_count"] == 2
+    assert cue["summary_setup"] == {
+        "tool": "request_capability", "tool_id": "compact_conversation",
+    }
+    assert "not source evidence" in cue["guidance"]
+
+    both = [{"copy_ref": copy_ref, "passage_refs": [first_ref, second_ref]}]
+    unbounded = context.assemble(
+        call, task, source_refs=[copy_ref], control_ref=control_ref,
+        selected_source_inputs=both, estimate_tokens=estimate,
+    )
+    bounded = context.assemble(
+        call, task, source_refs=[copy_ref], control_ref=control_ref,
+        selected_source_inputs=both,
+        allowance=unbounded.estimated_tokens + 400, estimate_tokens=estimate,
+    )
+    bounded_index = json.loads(bounded.messages[-1]["content"])
+    assert "rolling_context" in bounded_index, (
+        unbounded.estimated_tokens, bounded.estimated_tokens, sorted(bounded_index)
+    )
+    near = bounded_index["rolling_context"]
+    assert near["trigger"] == "near_complete_input_limit"
 
 
 def test_compacted_checked_window_uses_quality_for_original_partial_status(tmp_path) -> None:
@@ -2975,6 +3055,16 @@ def test_followup_target_text_is_hidden_after_source_use_revocation(tmp_path, in
         store.get(**saved["forged_target"]), store.get(**saved["snapshot"]), [],
     )["status"] == "data_unavailable_due_source_use"
     chosen_sources = [source_ref] if include_source else []
+    inline = context.assemble(
+        call, task, control_ref=saved["control"], source_refs=chosen_sources,
+        allowance=10000, estimate_tokens=len,
+    )
+    inline_target = json.loads(inline.messages[-1]["content"])["followup_target"]
+    assert inline_target["target_body_text"] == secret
+    assert inline_target["source_dependency_refs"] == [source_ref]
+    assert inline_target["source_dependencies_omitted_from_input"] == (
+        [] if include_source else [source_ref]
+    )
     pack = context.assemble(
         call, task, control_ref=saved["control"], source_refs=chosen_sources
     )
@@ -3092,11 +3182,15 @@ def test_followup_target_text_is_hidden_after_source_use_revocation(tmp_path, in
         return ref(updated)
 
     store.transact("source-followup-revoke", {}, revoke, mission_id="m")
-    after = context.assemble(call, task, control_ref=saved["control"])
+    after = context.assemble(
+        call, task, control_ref=saved["control"],
+        allowance=10000, estimate_tokens=len,
+    )
     target = json.loads(after.messages[-1]["content"])["followup_target"]
     assert target["target_text_status"] == "data_unavailable_due_source_use"
     assert target["source_dependency_refs"] == [source_ref]
     assert "target_body_preview" not in target and "target_title" not in target
+    assert "target_body_text" not in target
     assert secret not in canonical(after.messages)
 
     page = context.read_omitted_page(

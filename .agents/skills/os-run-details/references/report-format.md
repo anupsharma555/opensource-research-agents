@@ -13,6 +13,17 @@ local time and explicit timezone of this finalized report revision, for example
 **Report updated (draft):** instead. Refresh the timestamp when revising the report;
 do not infer an old completion time from a run timestamp or present a revision
 time as the mission's completion time. Preserve the prior report when revising it.
+For an evaluation, follow the timestamp with **What are we testing?** and a
+plain-language sentence about the behavior under observation. Next add **Which
+checklists are we testing?** with one line per exact item: label, result for this
+run, current tracker state when known, and the immediate reason for a partial or
+failed result. Put the summary paragraph directly after that short list. A
+research run without an evaluation need not invent these fields.
+
+Use bold sparingly in evaluator-authored text. It should help the reader find
+the result and the few facts that explain it, such as a rejected action's cause
+or what was not saved. Avoid bolding entire sentences or repeating emphasis in
+every table cell. Never add bold inside a verbatim model answer.
 
 1. **Summary:** one short paragraph stating the practical task and material,
    the behavior being tested, and what actually happened. Follow-ups briefly
@@ -27,9 +38,16 @@ time as the mission's completion time. Preserve the prior report when revising i
    and the effect. For example: "OSRA's backend rejected the reply before saving
    it because the agent targeted its own outgoing question. Its peer had already
    answered; the pending action was to review that answer." Keep technical error
-   codes in supporting detail when they do not help explain the result.
+   codes in supporting detail when they do not help explain the result. State the
+   cause or supported uncertainty beside the problem in the summary and step;
+   a later diagnostics section can expand the evidence but must not be the first
+   place the reader learns why the action failed. Explain a code or version number
+   through what it represents and what the mismatch prevented.
 5. **Actual output and assessment:** identify who contributed each part, show the
-   complete answer unchanged, then separate the evaluator's assessment.
+   complete answer unchanged inside one opening and one closing double quote,
+   then separate the evaluator's assessment. For two saved answers, use two
+   distinct pairs of quotes. Keep source text, tool results and evaluator prose
+   outside those answer quotes.
 6. **Reasoning summary, diagnostics, usage and traces:** explain important choices
    and failures in the main report, followed by accounting and evidence links.
 
@@ -213,7 +231,12 @@ cause is inferred rather than recorded, label that uncertainty and link the evid
   such as “Yes — full question, scope and supplied passage in 2/2 sent requests.”
   Separate these fields if coverage differs. Source availability, a pointer or an
   inclusion receipt alone does not prove full text delivery or use.
-- **Starting material:** a concise source identity/link and retained/fresh status.
+- **Starting material:** list each supplied source by descriptive title or identity
+  with a clickable original-source link (page, abstract or document) and
+  retained/fresh status. Use a short list or table for multiple sources; do not
+  leave links only in the technical companion. For local-only sources, link the
+  available retained file; explicitly mark unavailable links. Distinguish the
+  original URL from the exact retained copy inspected by the model.
 - **Web providers used:** actual provider routes observed, with calls by provider
   when recorded; configured availability does not count as use. Distinguish
   search providers, page fetchers/renderers and model-provider browsing.

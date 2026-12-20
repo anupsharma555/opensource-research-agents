@@ -119,11 +119,14 @@ passages, source-backed claims still need their checked citations, and existing
 source-use restrictions still apply. Skill pins and saved tool descriptors are
 unchanged.
 
-The developer instructions begin with shared `CALL NOW`, `REQUEST FIRST` and
-`NEXT TURN` guidance and research rules. The exact peer identity follows this
-shared prefix, before the role-specific catalog. Only attached function schemas
-are callable now; a catalog-only local
-tool requires a separate `request_capability` turn before use. Native browser
+Sage and Mxra's developer instructions start with their saved name and role.
+Headings separate research, source checks, peer work and tool selection. The
+instructions explain where to find the current task and each direction of an
+exchange in the model's JSON messages. Their current-records message places the
+task objective and run scope ahead of current peer work and saved history. Other
+roles use the shared research and tool prefix before their identity. Only
+attached function schemas are callable now; a catalog-only local tool requires a
+separate `request_capability` turn before use. Native browser
 selection remains a distinct provider route. A verified unexposed-function error
 offers this request-first route only while the exact local tool remains granted.
 This makes the contract more visible; correct model selection still needs live
@@ -131,6 +134,15 @@ qualification.
 `discover_capabilities` remains available for refresh and compatibility.
 The catalog consumes input tokens and participates in the same complete-request
 budget checks as instructions, selected sources and tool schemas.
+
+The role stays in the leading developer message. The active task remains near
+the end of the full request, at the front of the final current-records message.
+This follows the placement patterns suggested by long-context retrieval studies
+and keeps current work close to the next decision. It is a design choice whose
+behavioral effect on Sage and Mxra needs a matched live comparison.
+[GPT-OSS message roles](https://developers.openai.com/cookbook/articles/openai-harmony) ·
+[Lost in the Middle](https://aclanthology.org/2024.tacl-1.9/) ·
+[Agent context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
 
 Repeated input has two costs: the size of each request and the number of turns
 that resend it. Preserve short purposes for every granted tool and essential
@@ -328,12 +340,12 @@ request without usage remains unknown. Measure complete serialized requests and
 preserve the full capability catalog in before/after checks; a smaller prompt
 alone does not prove fewer turns, lower total usage, or a supported final answer.
 
-Supported Qwen medium-reasoning collection requests use the pinned local
+Supported Qwen medium, low and non-thinking collection requests use the pinned local
 Tokenizers/Jinja chat-template estimator, including ordered assistant/tool
 history. Its [asset notice](../../src/ora/models/assets/QWEN_TOKENIZER_NOTICE.md)
 records provenance and hashes; no tokenizer is downloaded during a run. Groq's
 private rendering remains unverified, so this is an input estimate, not billing
-or cache-hit evidence. Unsupported settings and final response-schema requests
+or cache-hit evidence. Other unsupported settings and final response-schema requests
 retain the labelled byte surrogate. Exact saved requests replay their original
 estimator basis. Partial-template stage measurements may have signed adjustments;
 only the complete request count governs input admission.

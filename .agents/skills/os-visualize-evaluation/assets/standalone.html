@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@@TITLE@@</title>
+<style>
+  :root { color-scheme: light dark; --foreground: light-dark(#142536, #e2ebf4);
+    --muted-foreground: light-dark(#46586a, #aebecd); --border: light-dark(#c2ced9, #3c5368);
+    --background: light-dark(#f6f8fa, #142130); --blue: light-dark(#244f9b, #89b9ff);
+    --green: light-dark(#067346, #83d9a9); --red: light-dark(#ae2b32, #ff9a9c);
+    --yellow: light-dark(#8a6700, #f6d457); --orange: light-dark(#984d02, #ffbd75);
+    --purple: light-dark(#7748a8, #d4b0ff); --black: light-dark(#000, #e2ebf4);
+    font: 16px/1.45 system-ui, sans-serif; }
+  body { box-sizing: border-box; max-width: 62rem; margin: 0 auto; padding: clamp(1rem, 4vw, 3rem);
+    background: var(--background); color: var(--foreground); }
+  h2, h3, p { margin: 0; }
+  .table { border-collapse: collapse; }
+  .table th, .table td { padding: .4rem; border-block-end: 1px solid var(--border); }
+  .text-small { font-size: .875rem; }
+  .btn { font: inherit; color: var(--foreground); background: transparent; border: 1px solid var(--border);
+    min-height: 44px; padding: .35rem .8rem; border-radius: .45rem; cursor: pointer; }
+  .btn[aria-pressed="true"] { background: var(--foreground); color: var(--background); }
+  summary { min-height: 30px; cursor: pointer; }
+  @media (pointer: coarse) { summary { min-height: 44px; } }
+</style>
+</head>
+<body>
+<main>@@WORKFLOW@@</main>
+</body>
+</html>

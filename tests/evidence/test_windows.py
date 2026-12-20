@@ -72,6 +72,16 @@ def test_long_block_cursor_continues_without_loss_and_replays_after_restart(tmp_
     while cursor is not None:
         page = read_source_window(library, f"window-{index}", copy_ref,
                                   block_limit=1, char_limit=1200, **cursor)
+        position = page["source_position"]
+        assert position["coordinate_system"] == "exact_retained_utf8_text"
+        assert position["char_start"] == index * 1200
+        assert position["char_end"] == min(len(text), (index + 1) * 1200)
+        assert position["char_total"] == len(text)
+        assert position["chars_remaining"] == len(text) - position["char_end"]
+        assert position["estimated_total_sequential_windows"] == (len(text) + 1199) // 1200
+        assert position["window_count_char_limit"] == 1200
+        assert position["window_count_basis"].startswith("estimate_")
+        assert position["line_start"] == position["line_end"] == 1
         slices.extend(item["text_preview"] for item in page["passages"])
         refs.extend(page["passage_refs"])
         cursor = page["next_cursor"]
@@ -84,6 +94,21 @@ def test_long_block_cursor_continues_without_loss_and_replays_after_restart(tmp_
         library.store.get(**copy_ref)["body"]["content_sha256"]
     )
     assert reopened.store.get(**saved["copy_ref"])["body"]["blob"] is not None
+
+
+def test_plain_utf8_window_reports_exact_line_span(tmp_path):
+    text = "DOI: 10.1234/window\nFirst line.\nSecond line.\nThird line."
+    library, saved = checked_copy(tmp_path, text.encode(), mime="text/plain",
+                                  surface="abstract")
+    start = text.index("Second")
+    page = read_source_window(library, "window-lines", saved["copy_ref"],
+                              block_limit=1, char_offset=start, char_limit=18)
+    position = page["source_position"]
+    assert (position["char_start"], position["char_end"], position["char_total"]) == (
+        start, start + 18, len(text),
+    )
+    assert (position["line_start"], position["line_end"]) == (3, 4)
+    assert position["estimated_remaining_sequential_windows"] > 0
 
 
 def test_repeated_words_keep_distinct_exact_locators_and_idempotent_replay(tmp_path):
@@ -183,6 +208,12 @@ def test_pdf_window_reports_page_and_table_context_without_claiming_cell_validit
                                   table_check=table_check)
     page = read_source_window(library, "pdf-window", saved["copy_ref"], block_limit=1)
     assert "page=1" in page["passages"][0]["locator"]
+    assert page["source_position"]["page_start"] == 1
+    assert page["source_position"]["page_end"] == 1
+    assert page["source_position"]["page_total_status"] == "unknown"
+    assert page["source_position"]["coordinate_system"] == (
+        "concatenated_retained_extracted_blocks"
+    )
     assert page["table_context"]["rendered_original_check"] == table_check
     assert "does not validate a table cell" in page["table_context"]["caution"]
     later = read_source_window(library, "pdf-later-window", saved["copy_ref"],

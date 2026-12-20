@@ -23,8 +23,23 @@ def _assert_guidance(packet: dict, *, name: str, role_id: str, question: str) ->
     developer = packet["messages"][0]
     assert developer["role"] == "developer"
     instructions = developer["content"]
-    identities = [part for part in instructions.split("\n\n") if part.startswith("You are ")]
-    assert identities == [f"You are {name}, a {role_id.replace('_', ' ')} peer."]
+    parts = instructions.split("\n\n")
+    role = {
+        "evidence_preparation_synthesis": "an evidence synthesis peer",
+        "independent_methods_reviewer_critic": "an independent methods reviewer peer",
+    }[role_id]
+    assert parts[0] == f"You are {name}, {role}."
+    assert [part for part in parts if part.startswith("You are ")] == parts[:1]
+    evidence = next(part for part in parts if part.startswith("## Read and check evidence"))
+    assert "\n- Build provisional answers from permitted evidence." in evidence
+    assert "Start with task.objective and run_scope in current_records" in instructions
+    assert "A peer's review of your reply is separate from the answer to your question" in instructions
+    direction = next(part for part in parts if part.startswith("## Match each action"))
+    assert "Use incoming_request.ref for a reply" in direction
+    assert "request_ref.id and answer_ref.id from the same preview or review cue" in direction
+    assert "Use the matching version when the schema asks for one" in direction
+    assert "answer_request_id only for that incoming request" in direction
+    assert "Publish your own report without answer_request_id" in direction
     assert "When the task explicitly requires peer or reciprocal assessment" in instructions
     assert "Finish directly when peer work is not required and adds no value" in instructions
     assert "Answer unanswered incoming requests" not in instructions  # Superseded wording.
@@ -35,8 +50,8 @@ def _assert_guidance(packet: dict, *, name: str, role_id: str, question: str) ->
         "Use a purpose/reason field when supported",
         "Cite inspected supporting source/span IDs",
         "For studies, match claims to the exact report, population, comparator, outcome and timepoint",
-        "incoming_request (owner=peer)",
-        "peer_answer_review_cue (owner=you)",
+        "incoming_request asks you to reply",
+        "peer_answer_review_cues answer your question: read and review them, not reply to them",
         "even while your own check is pending",
         "For a genuine blocking gap, ask a focused question first",
         "your current finding, missing evidence and exact refs",
@@ -59,6 +74,15 @@ def _assert_guidance(packet: dict, *, name: str, role_id: str, question: str) ->
     )
     assert question in user_content
     assert "When the task explicitly requires peer or reciprocal assessment" not in user_content
+    current = json.loads(packet["messages"][-1]["content"])
+    assert list(current)[:2] == ["task", "run_scope"]
+    assert next(iter(current["task"])) == "objective"
+    assert current["task"]["objective"] == question
+    publication = next(item["function"] for item in packet["tools"]
+                       if item["function"]["name"] == "publish_result")
+    answer_id = publication["parameters"]["properties"]["answer_request_id"]
+    assert "Only for replying to incoming_request" in answer_id["description"]
+    assert "outgoing peer request" in answer_id["description"]
 
 
 def test_peer_guidance_is_serialized_for_both_saved_roles_without_task_injection(

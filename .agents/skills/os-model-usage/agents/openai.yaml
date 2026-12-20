@@ -1,0 +1,4 @@
+interface:
+  display_name: "OS Model Usage"
+  short_description: "Track separate Groq and OpenRouter tokens and cost"
+  default_prompt: "Use $os-model-usage to summarize saved Groq and OpenRouter usage in separate provider lanes, distinguishing reported cost and estimated headroom from confirmed capacity."

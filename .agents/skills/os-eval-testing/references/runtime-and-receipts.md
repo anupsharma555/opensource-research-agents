@@ -115,6 +115,42 @@ below. A deliberate denied-source condition is expected, not automatically a
 failure. If a natural agent chooses a valid alternate action, judge the task
 outcome rather than treating script deviation as a defect.
 
+## Estimate a token ceiling from saved runs
+
+1. Define the next observable outcome. Sketch the useful turns that might remain,
+   including a peer or repair turn where the workflow has already required one.
+   Treat the turn count as a forecast.
+2. Use exact linked receipts from [OS Model Usage](../../os-model-usage/SKILL.md).
+   Prefer recent comparable turns from the same run and stage. Match provider,
+   model settings, role, tool catalog, source load and context shape where
+   practical. Record the sample size, median and a conservative observed upper
+   value for input, completion and total tokens. With a small sample, use its
+   maximum as a scenario, not a percentile claim. Cached input and reasoning
+   tokens are already counted in the input and completion totals.
+3. For a serial runner, estimate the ceiling as settled campaign usage plus
+   projected actual usage for all but the last planned turn, plus the input
+   estimate and full configured output reservation for that last admission.
+   Use the exact estimate of a prepared packet for the immediate admission check.
+   For later turns, allow for context growth and the larger plausible role or
+   packet size. Include concurrent outstanding reservations without counting
+   them again as settled usage. Reconcile unknown dispatches before releasing
+   their holds. Keep the spend cap, context window and rate limits separate.
+4. Compare the forecast with the proposed ceiling before dispatch. When possible,
+   check it against a withheld recent turn. Save the sample, arithmetic, assumptions
+   and any observed stop or forecast miss. Update the forecast with actual usage as
+   the case progresses. A forecast does not raise an authorized ceiling. Keep the
+   per-call output setting fixed in a same-condition continuation.
+
+For example, a serial campaign with 80,000 settled tokens, a plan for three
+more turns at up to 12,000 actual tokens each, and a plausible last packet of
+13,000 input tokens with a 5,000-token completion reserve needs about 122,000
+cumulative tokens. Check the next prepared packet separately before dispatch.
+For a paid run, make the parallel dollar estimate from comparable settled costs
+and the conservative price reservation for the last planned admission. Compare
+that headroom with both the campaign spend cap and the provider key's remaining
+allowance. Provider balance and the campaign cap can differ even when every
+inference receipt is settled.
+
 ## Token counter and minute waits
 
 Use the runtime's existing tokenizer and durable capacity ledger, not a second
@@ -179,6 +215,17 @@ describes token reset headers and `retry-after`. Read it when changing header
 interpretation; use the selected account's observed limits rather than a fixed
 8,000-token default. The runtime uses a conservative local window; its counter
 cannot observe all usage from other applications.
+
+For Neat/OpenRouter, the local route has 10 requests/minute, a 50,000-token
+complete-request input estimate and 10,000 completion tokens per turn. These
+are configured safety ceilings; an upstream token/minute limit has not been
+verified. The native packet uses balanced routing with Groq excluded, so each
+accepted call can land on a different eligible endpoint. Use the saved exact
+packet, response usage and `Retry-After`; do not apply Groq's 8K observation or
+its header interpretation to this quota domain. A read-only generation lookup
+can establish the actual provider and cost after a captured completion. Keep
+the key's spending cap and aggregate paid-test allowance separate from token
+reservations, and do not infer zero cost from an absent usage field.
 
 ## Minimum private evidence
 

@@ -182,6 +182,7 @@ def test_old_prepared_activation_call_resumes_after_new_catalog_load(tmp_path, m
             # The legacy activation catalog predates the parallel catalog pin.
             body.pop("parallel_research_version", None)
             body.pop("reader_action_purpose_tool_version", None)
+            body["peer_request_decline_tool_version"] = 1
             return tx.put("mission_run", run.run_id, body, expected_version=saved["version"])
 
         old.store.transact("old-activation-catalog", {}, before_parallel_catalog)

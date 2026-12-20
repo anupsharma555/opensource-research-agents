@@ -88,8 +88,7 @@ def test_omitted_peer_cue_uses_delivered_version_and_recovers_after_reopen(tmp_p
     assert cue["status"] == "omitted_from_input"
     assert cue["authority"] == "unverified_peer_data"
     assert cue["availability"] == (
-        "This peer message is saved and available to read. "
-        "Its text is not included in this input."
+        "Saved peer message available to read. Text omitted from this input."
     )
     assert cue["read_request"] == {
         "tool": "read_context_record", "inclusion_id": inclusion["id"],
@@ -314,8 +313,7 @@ def test_service_serializes_cue_under_observed_input_pressure(
         assert message_ref in [item["ref"] for item in inclusion["body"]["omitted"]]
         cue = index["incoming_request"]["peer_payload"]
         assert cue["availability"] == (
-            "This peer message is saved and available to read. "
-            "Its text is not included in this input."
+            "Saved peer message available to read. Text omitted from this input."
         )
         assert cue["read_request"] == {
             "tool": "read_context_record", "inclusion_id": inclusion["id"],
@@ -336,11 +334,13 @@ def test_service_serializes_cue_under_observed_input_pressure(
         without["incoming_request"].pop("peer_payload")
         without["incoming_request"]["recipient_id"] = recipient["body"]["actor_id"]
         without["message_refs"] = [message_ref]
-        without["request_dispositions"] = [{
+        # Preserve any existing directional metadata on both sides. Only
+        # reconstruct a disposition if packing removed the redundant record.
+        without.setdefault("request_dispositions", [{
             "ref": ref(host.store.get("mail_request", "cue-service-request")),
             "status": "unanswered", "answer_refs": [],
             "accepted_answer_ref": None, "replacement_request_ref": None,
-        }]
+        }])
         baseline = estimate_context_tokens(canonical(without))
         assert estimate_context_tokens(canonical(index)) - baseline <= 101
         counterfactual = deepcopy(packet)

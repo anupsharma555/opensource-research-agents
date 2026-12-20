@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
 import uuid
 from pathlib import Path
@@ -11,7 +12,6 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ora.contracts.models import EvidencePacket
-from ora.credentials import CredentialProfileError, validate_selection
 from ora.skills import load_registry
 
 from .capabilities import COMMON_TOOL_IDS, CapabilityCatalog, capability_view, content_hash
@@ -61,10 +61,10 @@ def _check_settings(settings: dict[str, Any]) -> None:
                 if key == "credential_profile" and child in ("primary", "backup"):
                     continue
                 if key == "quota_domain":
-                    try:
-                        validate_selection("primary", child)
-                    except CredentialProfileError as exc:
-                        raise ConfigurationError("Quota domain needs a nonsecret domain label") from exc
+                    if not (isinstance(child, str) and re.fullmatch(
+                        r"(?:groq|gemini|openrouter)-[a-z0-9_-]{1,58}", child,
+                    )):
+                        raise ConfigurationError("Quota domain needs a nonsecret provider label")
                     continue
                 normalized = "".join(
                     character.casefold()

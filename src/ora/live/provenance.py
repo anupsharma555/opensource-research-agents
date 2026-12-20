@@ -21,6 +21,15 @@ from ora.agents import (
 from ora.agents.capabilities import content_hash, validate_arguments
 from ora.state import StateStore
 
+# The supplied-evidence host has no deferred skill activation or mission tools.
+# Preserve the historical role-specific instruction set in prompts and receipts.
+LEGACY_ROLE_SKILLS = {
+    "evidence_preparation_synthesis": frozenset({"general-web-discovery", "evidence-linking"}),
+    "independent_methods_reviewer_critic": frozenset({
+        "general-web-discovery", "evidence-linking", "study-appraisal",
+    }),
+}
+
 
 class LiveProvenance:
     def __init__(self, root: Path, state_dir: Path, tools: list[dict[str, Any]]) -> None:
@@ -98,7 +107,7 @@ class LiveProvenance:
         )
         skill_choices = {
             ref["skill_id"]: "concise" for ref in registry.roles[role_id]["skill_refs"]
-            if ref["skill_id"] != "task-planning"  # MissionService-only optional capability.
+            if ref["skill_id"] in LEGACY_ROLE_SKILLS[role_id]
         }
         for skill_id in skill_choices:
             current = registry.skills[skill_id]

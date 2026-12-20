@@ -227,6 +227,42 @@ def record_wait_choice(
                 "proposal_dependency",
             }:
                 raise ObservationToolError("Unknown wait dependency")
+            if item["kind"] == "peer_request":
+                if set(item) != {
+                    "kind", "request_id", "request_version",
+                    "target_control_id", "target_control_version",
+                }:
+                    raise ObservationToolError(
+                        "Peer wait needs request_id, request_version, "
+                        "target_control_id and target_control_version"
+                    )
+                input_ref = {
+                    "kind": "mail_request", "id": item["request_id"],
+                    "version": item["request_version"],
+                }
+                request_record = require_ref(tx, mission_id, input_ref)
+                current_request = tx.get("mail_request", request_record["id"])
+                latest = current_request["body"] if current_request else request_record["body"]
+                if (latest.get("requester_id") == body["actor_id"]
+                        and (latest.get("cause_ref") or {}).get("id") == body["task_id"]
+                        and latest.get("status") in {
+                            "awaiting_review", "partial_awaiting_review",
+                        }
+                        and isinstance(latest.get("answer_refs"), list)
+                        and latest["answer_refs"]):
+                    # An already saved answer needs review, not a new wait.
+                    # Do not endorse or dereference the proposed target; no
+                    # wait decision or control change is saved on this path.
+                    available.append({
+                        "kind": "peer_request",
+                        "request_ref": ref(current_request) if current_request else input_ref,
+                        "status": latest["status"],
+                        "answer_refs": latest["answer_refs"],
+                        "accepted_answer_ref": latest.get("accepted_answer_ref"),
+                        "replacement_request_ref": latest.get("replacement_request_ref"),
+                        "requested_wait_valid": False,
+                    })
+                    continue
             target_ref = {
                 "kind": "mission_task_control",
                 "id": item.get("target_control_id"),

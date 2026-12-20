@@ -47,6 +47,7 @@ def _window_turn(tmp_path, *, omit_legacy_optional_fields=False):
     if omit_legacy_optional_fields:
         result.pop("omissions")
         result.pop("source_selection_omissions")
+        result.pop("source_position", None)
     private = store.put_blob(canonical({
         "content": None,
         "tool_calls": [{
@@ -218,6 +219,7 @@ def test_legacy_window_without_optional_limits_keeps_quality_backed_partial_stat
     assert presented["returned_chars"] == 800
     assert presented["original_source_partial"] is False
     assert presented["saved_omissions_count"] is None
+    assert "source_position" not in presented
     assert presented["remaining_in_block_chars"] is None
     assert presented["next_cursor_scope"] == "retained_extracted_text_only"
 

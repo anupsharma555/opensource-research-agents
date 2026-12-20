@@ -25,11 +25,11 @@
   "instruction_variants": {
     "concise": {
       "path": "runtime_skills/general_web_discovery/CONCISE.md",
-      "sha256": "3dc619ec50c860e8835f531af79c00f9c6baf9b7c0fbbd2f809379b016c91227"
+      "sha256": "1f3cb0bb4fd26563337ad089a7aca8b48e35d23ae94652b3d9601d5b23ea4234"
     },
     "rich": {
       "path": "runtime_skills/general_web_discovery/RICH.md",
-      "sha256": "baa9d9c2023814bb0e2d0ac2877d915352694b289233bac80551022f3782c06b"
+      "sha256": "e496ea89b4e66a3cdb3eeb3ad9d04b89717c5373c6ca288235ce8a3af3465586"
     }
   },
   "output_contract": "Project-owned internal candidate link only after separately inspected source evidence; discovery leads are not a wire schema.",
@@ -40,5 +40,5 @@
   "schema": "ora.runtime_skill.v1",
   "skill_id": "general-web-discovery",
   "trigger": "Use when a research question may benefit from public web discovery beyond scholarly records.",
-  "version": "3.0.0"
+  "version": "3.0.1"
 }

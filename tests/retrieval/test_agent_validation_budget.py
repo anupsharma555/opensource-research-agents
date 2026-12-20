@@ -2,6 +2,7 @@
 
 import io
 import json
+import shutil
 import socket
 import urllib.error
 import urllib.request
@@ -14,9 +15,10 @@ from ora.models.token_estimate import (
     QWEN_SURROGATE_BASIS,
     QWEN_TEMPLATE_BASIS,
     QWEN_TEMPLATE_LOW_BASIS,
+    QWEN_TEMPLATE_NONE_BASIS,
     estimate_request_tokens,
 )
-from ora.retrieval.agent_validation_budget import AgentBudget, BudgetStop
+from ora.retrieval.agent_validation_budget import AgentBudget, BudgetAdmissionStop, BudgetStop
 
 
 class Response(io.BytesIO):
@@ -135,10 +137,14 @@ def test_qwen_text_requires_opt_in_and_reserves_native_input(tmp_path):
             pytest.fail("reopened native Qwen ledger under legacy estimate policy")
 
 
-def test_qwen_low_native_budget_uses_distinct_pinned_basis(tmp_path):
-    request, raw = qwen_text_request(tmp_path, reasoning_effort="low")
+@pytest.mark.parametrize(("effort", "basis"), [
+    ("low", QWEN_TEMPLATE_LOW_BASIS),
+    ("none", QWEN_TEMPLATE_NONE_BASIS),
+])
+def test_qwen_native_budget_uses_distinct_pinned_effort_basis(tmp_path, effort, basis):
+    request, raw = qwen_text_request(tmp_path, reasoning_effort=effort)
     estimate = estimate_request_tokens(raw)
-    assert estimate.basis == QWEN_TEMPLATE_LOW_BASIS
+    assert estimate.basis == basis
     sent = []
 
     def opener(_self, value, **_kwargs):
@@ -148,17 +154,17 @@ def test_qwen_low_native_budget_uses_distinct_pinned_basis(tmp_path):
         }}).encode())
 
     with AgentBudget(
-        tmp_path / "low-native.json", allow_qwen_text=True,
+        tmp_path / f"{effort}-native.json", allow_qwen_text=True,
         qwen_estimate_policy="native_when_supported", model_limit=1,
         token_limit=estimate.tokens + 100, retrieval_limit=0,
     ) as budget:
         budget.open(opener, object(), request)
         entry = budget.data["model_attempts"][0]
         assert entry["estimated_input_tokens"] == estimate.tokens
-        assert entry["token_estimate_basis"] == QWEN_TEMPLATE_LOW_BASIS
+        assert entry["token_estimate_basis"] == basis
         assert entry["planned_tokens"] == estimate.tokens + 100
         assert entry["actual_tokens"] == 20
-    assert sent[0]["reasoning_effort"] == "low"
+    assert sent[0]["reasoning_effort"] == effort
     assert sent[0]["reasoning_format"] == "parsed"
 
 
@@ -517,6 +523,63 @@ def test_uncertain_transport_is_durable_and_cannot_restart(tmp_path):
     with pytest.raises(BudgetStop, match="uncertain_transport"):
         with AgentBudget(path):
             pytest.fail("replayed uncertain request")
+
+
+@pytest.mark.parametrize("packet_shape", [
+    "A newly invited valid actor has a task-specific question.",
+    "A source-free navigation card links to a permitted source reader.",
+    "A peer reader page and its next exact offset are in the compact input.",
+])
+def test_explicit_pre_http_guard_saves_no_effect_and_releases_only_its_reservation(
+    tmp_path, packet_shape,
+):
+    path = tmp_path / "ledger.json"
+    outgoing = request(secret=packet_shape)
+    opener_calls = []
+
+    def blocked(candidate):
+        assert candidate is outgoing
+        raise AssertionError("private controller expected one packet shape")
+
+    with AgentBudget(path, model_limit=2, token_limit=1000, retrieval_limit=0) as budget:
+        with pytest.raises(BudgetAdmissionStop, match="pre_http_no_effect"):
+            budget.open(lambda *_a, **_kw: opener_calls.append(1), object(), outgoing,
+                        pre_http_guard=blocked)
+        entry = budget.data["model_attempts"][0]
+        receipt = entry["no_effect_receipt"]
+        assert entry["state"] == "pre_http_no_effect"
+        assert entry["actual_tokens"] == 0
+        assert receipt == {
+            "schema": "ora.private_pre_http_no_effect.v1",
+            "request_sha256": entry["request_sha256"],
+            "opener_entered": False,
+            "released_reservation_tokens": entry["planned_tokens"],
+        }
+        assert budget.data["planned_tokens"] == 0
+        assert budget.data["peak_planned_tokens"] == entry["planned_tokens"]
+        assert budget.data["stop_reason"] == "pre_http_no_effect"
+    assert opener_calls == []
+    assert "private controller" not in path.read_text()
+    copied = tmp_path / "copied-ledger.json"
+    shutil.copyfile(path, copied)
+    with pytest.raises(BudgetStop, match="pre_http_no_effect"):
+        with AgentBudget(copied, model_limit=2, token_limit=1000, retrieval_limit=0):
+            pytest.fail("replayed a copied no-effect request")
+
+
+def test_opener_exception_without_explicit_pre_http_guard_remains_uncertain(tmp_path):
+    path = tmp_path / "ledger.json"
+
+    def ambiguous(*_args, **_kwargs):
+        raise AssertionError("possibly after dispatch")
+
+    with AgentBudget(path, model_limit=1, token_limit=1000, retrieval_limit=0) as budget:
+        with pytest.raises(BudgetStop, match="uncertain_transport"):
+            budget.open(ambiguous, object(), request())
+        entry = budget.data["model_attempts"][0]
+        assert entry["state"] == "uncertain"
+        assert budget.data["planned_tokens"] == entry["planned_tokens"]
+    assert "possibly after dispatch" not in path.read_text()
 
 
 @pytest.mark.parametrize(("failure", "category"), [

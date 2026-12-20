@@ -8,7 +8,7 @@ from copy import deepcopy
 
 from ora.agents.capabilities import content_hash
 from ora.contracts.models import LiveStartRequest
-from ora.mission.service import CALLABILITY_GUIDANCE, UNHANDLED_COMMON_TOOLS
+from ora.mission.service import STRUCTURED_TOOL_GUIDANCE, UNHANDLED_COMMON_TOOLS
 from ora.mission.tool_attachment_policy import compact_model_tool_availability
 from tests.mission.test_capability_catalog import _index
 from tests.mission.test_service import service
@@ -76,7 +76,7 @@ def test_compact_notice_keeps_catalog_schemas_and_exact_deferred_membership(
         for field in ("not_ready_local_functions", "request_first_native_tools",
                       "native_browser_now", "peer_routes", "requested_but_not_attached"):
             assert notice[field] == raw[field]
-        assert "discover_capabilities is optional" in packet["messages"][0]["content"]
+        assert "can skip discover_capabilities" in packet["messages"][0]["content"]
         assert "discover_capabilities is optional" in notice["next_action"]
         assert "request_first_native_tools use a native provider turn" in notice[
             "request_first_rule"
@@ -86,7 +86,7 @@ def test_compact_notice_keeps_catalog_schemas_and_exact_deferred_membership(
         inputs = {
             "call": call, "configuration": config,
             "unhandled_tools": UNHANDLED_COMMON_TOOLS,
-            "current_guidance": CALLABILITY_GUIDANCE,
+            "current_guidance": STRUCTURED_TOOL_GUIDANCE,
         }
         assert compact_model_tool_availability(raw, **inputs) == notice
         unexpected_gap = deepcopy(raw)
@@ -95,7 +95,7 @@ def test_compact_notice_keeps_catalog_schemas_and_exact_deferred_membership(
         for marker in ("Historical callability guidance.", "Broken capability catalog: "):
             old = deepcopy(config)
             old["body"]["instructions"] = old["body"]["instructions"].replace(
-                CALLABILITY_GUIDANCE if marker.startswith("Historical")
+                STRUCTURED_TOOL_GUIDANCE if marker.startswith("Historical")
                 else "Role capability catalog: ", marker,
             )
             old["body"]["instructions_sha256"] = hashlib.sha256(
@@ -157,6 +157,8 @@ def test_selected_capability_and_fresh_incoming_question_keep_current_state(
                        for message in packet["messages"] if message.get("role") == "user"
                        and '"incoming_request"' in message.get("content", ""))
         assert current["incoming_request"]["question"] == question
+        assert list(current)[:2] == ["task", "run_scope"]
+        assert list(current).index("incoming_request") < list(current).index("details")
         assert current["incoming_request"]["owner"] == "peer"
         assert current["incoming_request"]["recipient_id"] == recipient["body"]["actor_id"]
     finally:
@@ -186,7 +188,7 @@ def test_native_and_legacy_or_invalid_catalog_keep_explicit_notice(
         inputs = {
             "call": call, "configuration": config,
             "unhandled_tools": UNHANDLED_COMMON_TOOLS,
-            "current_guidance": CALLABILITY_GUIDANCE,
+            "current_guidance": STRUCTURED_TOOL_GUIDANCE,
         }
         assert compact_model_tool_availability(raw, **inputs) == raw
     finally:

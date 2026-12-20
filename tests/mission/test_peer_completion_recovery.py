@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 
+from ora.agents.capabilities import validate_arguments
 from ora.contracts.models import LiveStartRequest
 from ora.coordination.board import ref
 from tests.mission.test_service import answer, serialized_peer_name, service, tool
@@ -13,10 +14,127 @@ from tests.mission.test_service import answer, serialized_peer_name, service, to
 def _drive_until(host, run_id: str, predicate) -> None:
     for _ in range(300):
         host._drive_run(host._run(run_id))
+        if errors := host._fixture_transport_errors:
+            raise errors[0]
         if predicate():
             return
         time.sleep(.005)
     raise AssertionError("Saved peer completion boundary did not advance")
+
+
+def test_unsaved_peer_request_publication_error_guides_a_valid_retry(
+    tmp_path, monkeypatch,
+) -> None:
+    packets = []
+
+    def transport(request, *, timeout):
+        packet = json.loads(request.data)
+        packets.append(packet)
+        turn = len(packets)
+        if turn == 1:
+            return tool("peer_request", {
+                "target_instance_id": "agent-critique",
+                "question": "Check this synthetic interpretation.",
+            }, turn)
+        if turn == 2:
+            return tool("publish_result", {
+                "title": "Synthetic assessment", "text": "The supplied claim is unverified.",
+                "citations": [], "limitations": ["No source was supplied."],
+            }, turn)
+        if turn == 5:
+            assert "list_optional_work" in {
+                item["function"]["name"] for item in packet["tools"]
+            }
+            return tool("list_optional_work", {}, turn)
+        if turn == 6:
+            optional = next(
+                json.loads(message["content"])
+                for message in packet["messages"]
+                if message.get("role") == "tool"
+                and message.get("name") == "list_optional_work"
+            )
+            assert all(
+                item["control_ref"]["kind"] == "mission_task_control"
+                and type(item["control_ref"]["version"]) is int
+                for item in optional["optional_work"]
+            )
+            return tool("publish_result", {
+                "title": "Scoped synthetic assessment",
+                "text": "The supplied claim is unverified without a source.",
+                "citations": [], "limitations": ["No source was supplied."],
+                "scope_completion": {
+                    "reason": "The failed request saved no question; no further peer check is needed for this bounded assessment.",
+                    "decisions": [],
+                },
+            }, turn)
+        assert turn in {3, 4}
+        feedback = [
+            json.loads(message["content"])
+            for message in packet["messages"]
+            if message.get("role") == "tool"
+            and message.get("name") == "publish_result"
+        ][-1]
+        assert feedback["status"] == "rejected"
+        assert feedback["external_action"] == "none"
+        assert "failed before saving a question" in feedback["condition"]
+        assert "no answer to review" in feedback["condition"]
+        assert "scope_completion" in feedback["valid_form"]
+        assert "list_optional_work" in feedback["next_action"]
+        assert "request_capability(tool_id=list_optional_work)" in feedback[
+            "next_action"
+        ]
+        publication = next(
+            item["function"] for item in packet["tools"]
+            if item["function"]["name"] == "publish_result"
+        )
+        completion = publication["parameters"]["properties"]["scope_completion"]
+        assert "Null leaves obligations open" in completion["description"]
+        assert "defer_work" in completion["description"]
+        assert "list_optional_work" in completion["properties"]["decisions"][
+            "description"
+        ]
+        assert "use [] when none need a decision" in completion["properties"]["decisions"][
+            "description"
+        ]
+        assert feedback["scope_completion_shape"] == {
+            "reason": "<replace with your evidence-based reason>",
+            "decisions": [],
+        }
+        validate_arguments(completion, feedback["scope_completion_shape"])
+        assert feedback["optional_work_route"] == [
+            {"tool": "request_capability", "arguments": {
+                "tool_id": "list_optional_work",
+            }},
+            {"tool": "list_optional_work", "arguments": {}},
+        ]
+        if turn == 3:
+            return tool("publish_result", {
+                "title": "Synthetic assessment", "text": "The supplied claim is unverified.",
+                "citations": [], "limitations": ["No source was supplied."],
+                "scope_completion": None,
+            }, turn)
+        return tool("request_capability", {
+            "tool_id": "list_optional_work",
+        }, turn)
+
+    host = service(tmp_path, monkeypatch, transport)
+    try:
+        run = host.start(LiveStartRequest(
+            request_id="unsaved-peer-publication-feedback",
+            question="Give a bounded assessment of a synthetic claim.",
+            agent_ids=["agent-synthesis"],
+        ))
+        _drive_until(host, run.run_id, lambda: host._run(run.run_id)["body"][
+            "status"
+        ] == "completed")
+        assert len(packets) == 6
+        assert not host.store.records("mail_request")
+        assert len(host.store.records("mission_scope_disposition")) == 1
+        assert host._control(run.run_id, "agent-synthesis")["body"][
+            "report_ref"
+        ] is not None
+    finally:
+        host.close()
 
 
 def test_failed_peer_request_keeps_direct_text_provisional_across_restart(
@@ -116,8 +234,10 @@ def test_invitation_and_unanswered_request_do_not_resolve_failed_peer_action(
 
     def transport(request, *, timeout):
         body = json.loads(request.data)
-        if serialized_peer_name(body) == "Mxra":
+        if "respond_invitation" in {item["function"]["name"] for item in body["tools"]}:
+            assert "You are Mxra (invited " in body["messages"][0]["content"]
             return tool("respond_invitation", {"decision": "declined"}, 90)
+        assert serialized_peer_name(body) == "Sage"
         requests.append(body)
         step = len(requests)
         if step == 1:

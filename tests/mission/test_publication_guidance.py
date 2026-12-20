@@ -31,6 +31,12 @@ def test_prepared_guidance_explains_shared_outcome_and_keeps_direct_completion(
         assert "Review peer replies with review_peer_answer and exact IDs" in instructions
         assert "Titles alone establish no findings" in instructions
         assert "attribute peer input" in instructions
+        assert "credit the peer only for claims in its answer or linked report" in instructions
+        assert "fact found only in the source as your own source finding" in instructions
+        review_tool = next(item["function"] for item in packet["tools"]
+                           if item["function"]["name"] == "review_peer_answer")
+        assert "mark missing requested content partly_answered even if the source contains it" in (
+            review_tool["description"])
         assert "Finish directly when peer work is not required and adds no value" in instructions
         attached = {item["function"]["name"] for item in packet["tools"]}
         assert {"peer_request", "read_context_record", "publish_result"} <= attached

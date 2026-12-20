@@ -25,6 +25,7 @@ ROLE_CATALOG_PURPOSE_SCHEMA = "ora.role_capability_catalog.purposes.v2"
 SKILL_TOOLS = {
     "study-appraisal": ("write_note", "read_note", "search_notes"),
     "task-planning": ("save_plan", "modify_plan", "read_plan"),
+    "publication-review": ("prepare_draft_review",),
 }
 
 CALLABILITY_GUIDANCE = (
@@ -76,11 +77,17 @@ def selected_ids(pins: dict, body: dict) -> list[str]:
     return sorted(active | {name for name, pin in pins.items() if not pin["optional"]})
 
 
-def legacy_planning_skill(root):
-    """Retain exact v1 bytes for saved pins; never upgrade an active old run."""
-    directory = "runtime_skills/task_planning/v1/"
+def legacy_planning_skill(root, version="1.0.0"):
+    """Retain exact archived bytes for saved planning pins."""
+    directories = {
+        "1.0.0": "runtime_skills/task_planning/v1/",
+        "2.0.0": "runtime_skills/task_planning/revisions/2026-11-11-v2.0.0/",
+    }
+    directory = directories.get(version)
+    if directory is None:
+        raise StateError("Archived planning version is unavailable")
     manifest = _read(root / directory / "manifest.json")
-    if (manifest.get("skill_id") != "task-planning" or manifest.get("version") != "1.0.0"
+    if (manifest.get("skill_id") != "task-planning" or manifest.get("version") != version
             or manifest.get("instruction_only") is not True or "helper" in manifest):
         raise StateError("Archived planning package is invalid")
 
@@ -88,7 +95,7 @@ def legacy_planning_skill(root):
         return _checked_file(root, {**spec, "path": directory + filename}, "Archived planning")
 
     return SkillDefinition(
-        "task-planning", "1.0.0", manifest,
+        "task-planning", version, manifest,
         {name: archived(manifest["instruction_variants"][name], filename)
          for name, filename in (("concise", "CONCISE.md"), ("rich", "RICH.md"))},
         archived(manifest["example"], "example.json"), None,
@@ -98,15 +105,20 @@ def legacy_planning_skill(root):
 def checked_registry(root, role_id: str, pins: dict, selected: list[str]):
     registry = load_registry(root, {"source_read_by_id", "study_appraisal"})
     allowed = {item["skill_id"]: item["version"] for item in registry.roles[role_id]["skill_refs"]}
+    archived_web_versions = {
+        "1.0.0": "v1",
+        "2.0.0": "v2",
+        "3.0.0": "revisions/2026-11-11-v3.0.0",
+    }
     for name in selected:
         pin = pins.get(name)
         skill = registry.skills.get(name)
         if (name == "general-web-discovery" and name in allowed and pin
-                and pin.get("version") in {"1.0.0", "2.0.0"}):
+                and pin.get("version") in archived_web_versions):
             archived_version = pin["version"]
-            directory = ("runtime_skills/general_web_discovery/v1/"
-                         if archived_version == "1.0.0"
-                         else "runtime_skills/general_web_discovery/v2/")
+            directory = (
+                f"runtime_skills/general_web_discovery/{archived_web_versions[archived_version]}/"
+            )
             manifest = _read(root / directory / "manifest.json")
             if manifest.get("skill_id") != name or manifest.get("version") != archived_version:
                 raise StateError("Archived web-discovery package is invalid")
@@ -117,8 +129,8 @@ def checked_registry(root, role_id: str, pins: dict, selected: list[str]):
             registry.skills[name] = skill
             allowed[name] = skill.version
         if (name == "task-planning" and name in allowed and pin
-                and pin.get("version") == "1.0.0"):
-            skill = legacy_planning_skill(root)
+                and pin.get("version") in {"1.0.0", "2.0.0"}):
+            skill = legacy_planning_skill(root, pin["version"])
             registry.skills[name] = skill
             allowed[name] = skill.version
         if (pin is None or skill is None or allowed.get(name) != pin["version"]

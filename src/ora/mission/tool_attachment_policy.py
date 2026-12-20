@@ -18,6 +18,11 @@ from .skill_activation import ROLE_CATALOG_ID_SCHEMA, ROLE_CATALOG_PURPOSE_SCHEM
 from .tool_catalog import DEFERABLE_CORE_TOOLS
 
 _KNOWN_UNAVAILABLE_BEFORE_SELECTION = frozenset({"release_capability"})
+ATTACHED_LOCAL_TOOL_GUIDANCE = (
+    "This local function was already attached to the request that "
+    "chose this action. Call it directly on the next turn; no further "
+    "request_capability call is needed."
+)
 
 
 def compact_model_tool_availability(

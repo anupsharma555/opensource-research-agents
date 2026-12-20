@@ -29,8 +29,8 @@ distinguish retained meaning from recovery after lost context.
 `os-qualify-run/references/mission-runtime.md` owns the detailed mission
 inspection prerequisites and optional private receipt helper. Its receipt
 counts metadata and selected small tool results, but does not read the full
-model input or report body for this in-chat explanation. `os-groq-usage` owns
-period-wide usage accounting. Neither helper should be mistaken for a complete
+model input or report body for this in-chat explanation. `os-model-usage` owns
+provider-separated period-wide usage accounting. Neither helper should be mistaken for a complete
 source-support or current-host proof.
 
 ## Report local and LangSmith traces
@@ -211,7 +211,7 @@ For figures, follow `figure_request_intent` → `figure_dispatch_attempt` →
 GPT-OSS request. State the auxiliary model, saved profile, selected page, question,
 interpretation, provider usage and unknown attempts. Do not count a vision call
 as zero-cost local work or silently combine its model totals with GPT-OSS.
-Run the `os-groq-usage` helper with `--model qwen/qwen3.8-27b` separately when
+Run the `os-model-usage` helper with `--provider groq --model qwen/qwen3.8-27b` when
 reporting that model's period totals. A pre-HTTP marker without response remains
 uncertain, not proof of successful inference or zero consumption.
 

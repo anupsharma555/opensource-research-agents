@@ -28,7 +28,8 @@ def _result(packet, name):
                 if item.get("role") == "tool" and item.get("name") == name)
 
 
-def test_web_operation_and_five_candidates_survive_capability_turns(tmp_path, monkeypatch):
+@pytest.mark.parametrize("constrained", [False, True])
+def test_web_operation_and_five_candidates_survive_capability_turns(tmp_path, monkeypatch, constrained):
     """Read the next serialized packet; the fake model retains no private handle."""
     monkeypatch.setenv("EXA_API_KEY", "synthetic-search-key")
     packets = []
@@ -84,6 +85,11 @@ def test_web_operation_and_five_candidates_survive_capability_turns(tmp_path, mo
             request_id="web-context-sizing", question="Find synthetic public guidance.",
             agent_ids=["agent-synthesis"],
         ))
+        if constrained:
+            host._update_control(host._control(run.run_id, "agent-synthesis"), input_budget={
+                "observed_limit_tokens": 8000, "target_fraction": 1.0,
+                "basis": "qualification_imposed_limit",
+            })
         drain(host, run.run_id, limit=20)
         assert len(packets) == 6, [
             (number, [message.get("name") for message in packet["messages"]
@@ -91,7 +97,8 @@ def test_web_operation_and_five_candidates_survive_capability_turns(tmp_path, mo
             for number, packet in enumerate(packets, 1)
         ]
         assert packets[4]["max_completion_tokens"] == 8192
-        assert input_estimates[4] < 8000, input_estimates
+        if constrained:
+            assert max(input_estimates) < 8000, input_estimates
         assert len(host.store.records("web_search_operation")) == 1
         saved = next(
             record for record in host.store.records("context_tool_result")

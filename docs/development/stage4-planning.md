@@ -84,7 +84,10 @@ insertion. The existing conversation may retain the original result; one-time
 insertion does not promise that its tokens disappear from later context. The rich
 instructions and example remain available after optional skill activation.
 
-New runs pin `task-planning` 2.0.0 and the create-only `save_plan` tool version 2.
+New runs pin `task-planning` 2.0.1 and the create-only `save_plan` tool version 2.
+This guidance revision asks peers to use actual host feedback before changing a
+plan and to mark intended work separately from completed effects. Saved v2.0.0
+pins resolve the exact dated archive; the plan tool contracts did not change.
 Saved v1 calls retain the original create-or-replace contract; their skill pins
 resolve the exact archived v1 instructions and two-tool selection. The archive
 must still match every original content hash. Existing runs never silently gain

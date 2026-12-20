@@ -24,6 +24,48 @@ class Clock:
         self.value += seconds
 
 
+def test_higher_header_rechecks_only_its_model_wait(tmp_path):
+    clock = Clock()
+    gpt = model_quota_scope("groq-verified-org", GPT_OSS_MODEL)
+    qwen = model_quota_scope("groq-verified-org", QWEN_MODEL)
+    store = StateStore(tmp_path, clock=clock)
+    policy = CapacityPolicy(
+        permits={"model": 2, "retrieval": 1, "compute": 1},
+        quotas={gpt: QuotaLimit(60), qwen: QuotaLimit(60)},
+        review_reserve=0,
+    )
+    scheduler = CapacityScheduler(store, policy)
+
+    def header(scope, limit, receipt):
+        scheduler.observe_rate_headers(
+            scope,
+            {"x-ratelimit-limit-tokens": str(limit),
+             "x-ratelimit-remaining-tokens": "0" if limit <= 8000 else "16000",
+             "x-ratelimit-reset-tokens": "60s"},
+            source_operation_id=f"seed-{scope}", observation_id=receipt,
+            observed_at=clock(),
+        )
+
+    header(gpt, 8000, "gpt-old")
+    header(qwen, 8000, "qwen-old")
+    for name, scope in (("gpt-turn", gpt), ("qwen-turn", qwen)):
+        scheduler.enqueue(name, task_id=name, lane=name, kind="model",
+                          quota_scopes=(scope,), estimated_tokens=9000)
+    assert scheduler.admit("host", "model") is None
+    assert scheduler.get("gpt-turn")["wake_at"] == clock() + 60
+    assert scheduler.get("qwen-turn")["wake_at"] == clock() + 60
+
+    header(gpt, 8000, "gpt-equal")
+    header(gpt, 7000, "gpt-lower")
+    assert scheduler.get("gpt-turn")["wake_at"] == clock() + 60
+    header(gpt, 16000, "gpt-upgraded")
+    assert scheduler.get("gpt-turn")["wake_at"] == clock()
+    assert scheduler.get("qwen-turn")["wake_at"] == clock() + 60
+    reopened = CapacityScheduler(StateStore(tmp_path, clock=clock), policy)
+    assert reopened.admit("host", "model")["operation_id"] == "gpt-turn"
+    assert reopened.get("qwen-turn")["wake_at"] == clock() + 60
+
+
 def _split_then_select_models(store, initial):
     legacy = "groq-selected"
     backup = "groq-verified-backup"

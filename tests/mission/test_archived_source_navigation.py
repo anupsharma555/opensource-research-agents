@@ -8,7 +8,7 @@ import pytest
 
 from ora.coordination.board import ref
 from ora.evidence import read_source_window
-from ora.mission.context import WorkingContext
+from ora.mission.context import ContextError, WorkingContext
 from ora.state.store import canonical
 from tests.evidence.test_coverage import checked_copy
 from tests.mission.test_context import fixture
@@ -20,16 +20,22 @@ HTML = (
 )
 
 
-def _archived_html_read(tmp_path, *, legacy=False, altered_section=None):
+def _archived_html_read(tmp_path, *, legacy=False, altered_section=None,
+                        changed_limit=False):
     library, saved = checked_copy(
         tmp_path, HTML, mime="text/html", surface="full_text", truncated=False,
     )
     store = library.store
     prior_call, task = fixture(store)
     copy_ref = saved["copy_ref"]
+    prior = (read_source_window(
+        library, "prior-html-window", copy_ref,
+        block_offset=0, block_limit=1, char_offset=0, char_limit=2000,
+    ) if changed_limit else None)
+    char_limit = 8000 if changed_limit else 2000
     window = read_source_window(
         library, "first-html-window", copy_ref,
-        block_offset=0, block_limit=1, char_offset=0, char_limit=2000,
+        block_offset=0, block_limit=1, char_offset=0, char_limit=char_limit,
     )
     assert window["passages"][0]["text_preview"] == "Abstract"
     assert window["next_cursor"] == {"block_offset": 1, "char_offset": 0}
@@ -49,17 +55,27 @@ def _archived_html_read(tmp_path, *, legacy=False, altered_section=None):
         },
         "next_request": {
             "source_id": copy_ref["id"], "source_version": copy_ref["version"],
-            **window["next_cursor"], "char_limit": 2000,
+            **window["next_cursor"], "char_limit": char_limit,
             "selection_mode": "replace",
         },
     }
+    if prior is not None:
+        assert [item["text_preview"] for item in prior["passages"]] == [
+            item["text_preview"] for item in window["passages"]
+        ]
+        result["progress_feedback"] = {
+            "scope": "this_task_prior_checked_read_windows",
+            "returned_chars": sum(len(item["text_preview"]) for item in window["passages"]),
+            "new_checked_location_chars": 0,
+            "exact_window_repeated": False,
+        }
     if not legacy:
         # This is the normal MissionService navigation projection from the
         # retained outline. It points to a location; it does not read that text.
         result["navigation"]["next_section_request"] = {
             "source_id": copy_ref["id"], "source_version": copy_ref["version"],
             "block_offset": 3 if altered_section == "unlisted_offset" else sections[1]["block_offset"],
-            "char_offset": 0, "char_limit": 2000, "selection_mode": "replace",
+            "char_offset": 0, "char_limit": char_limit, "selection_mode": "replace",
         }
         if altered_section == "foreign_copy":
             result["navigation"]["next_section_request"]["source_id"] = "another-copy"
@@ -71,7 +87,7 @@ def _archived_html_read(tmp_path, *, legacy=False, altered_section=None):
             "id": "html-window-tool", "type": "function", "function": {
                 "name": "read_source_window", "arguments": canonical({
                     "source_id": copy_ref["id"], "source_version": copy_ref["version"],
-                    "block_offset": 0, "char_offset": 0, "char_limit": 2000,
+                    "block_offset": 0, "char_offset": 0, "char_limit": char_limit,
                     "selection_mode": "replace",
                 }),
             },
@@ -87,7 +103,8 @@ def _archived_html_read(tmp_path, *, legacy=False, altered_section=None):
             "mission_id": "m", "run_id": run["id"], "actor_id": "peer",
             "task_id": task["id"], "source_refs": [copy_ref],
             "selected_passage_refs": {copy_ref["id"]: window["passage_refs"]},
-            "read_window_refs": [window["window_ref"]],
+            "read_window_refs": ([prior["window_ref"]] if prior is not None else [])
+            + [window["window_ref"]],
         })
         earlier = tx.get(**prior_call)
         call = tx.put("agent_call", "next-html-call", {
@@ -118,6 +135,81 @@ def _next_input(context, task, copy_ref, control, call, response, *, allowance=8
     assert pack.estimated_tokens <= allowance
     serialized = canonical({"messages": pack.messages})
     return pack, json.loads(json.loads(serialized)["messages"][-1]["content"])
+
+
+@pytest.mark.parametrize("allowance", [8000, 3200])
+def test_changed_limit_zero_new_progress_keeps_partial_navigation(
+    tmp_path, allowance,
+):
+    _, context, task, copy_ref, window, control, call, response = (
+        _archived_html_read(tmp_path, changed_limit=True)
+    )
+    pack, index = _next_input(
+        context, task, copy_ref, control, call, response, allowance=allowance,
+    )
+    latest = index["last_checked_window"]
+    assert latest["progress_feedback"] == {
+        "exact_window_repeated": False,
+        "new_checked_location_chars": 0,
+        "scope": "retained_source_locations_checked_for_this_task",
+    }
+    assert latest["next_cursor"] == {"block_offset": 1, "char_offset": 0}
+    assert latest["next_request"]["block_offset"] == 1
+    assert latest["next_request"]["char_limit"] == 8000
+    assert "complete_extracted_text" not in canonical(latest)
+    assert "Interpretation was limited" not in canonical(pack.messages)
+
+
+def test_changed_limit_zero_new_cue_is_absent_without_selected_source(tmp_path):
+    store, context, task, copy_ref, _window, control, call, response = (
+        _archived_html_read(tmp_path, changed_limit=True)
+    )
+    def unselect(tx):
+        current = tx.get(**control)
+        return ref(tx.put(current["kind"], current["id"], {
+            **current["body"], "selected_passage_refs": {}, "read_window_refs": [],
+        }, expected_version=current["version"]))
+
+    control = store.transact("unselect-zero-new-source", {}, unselect, mission_id="m")
+    pack = context.assemble(
+        call, task, source_refs=[], control_ref=control,
+        archived_tool_turn_refs=[response], allowance=8000, estimate_tokens=len,
+    )
+    index = json.loads(pack.messages[-1]["content"])
+    assert "last_checked_window" not in index
+    assert copy_ref in index["run_scope"]["inherited_source_refs"]
+    assert "Abstract" not in canonical(pack.messages)
+
+
+def test_changed_limit_zero_new_cue_rechecks_permission_and_actor(tmp_path):
+    store, context, task, copy_ref, _window, control, call, response = (
+        _archived_html_read(tmp_path, changed_limit=True)
+    )
+    original_call = store.get(**call)
+    foreign_call = store.transact(
+        "foreign-html-reader", {},
+        lambda tx: ref(tx.put("agent_call", "foreign-html-call", {
+            **original_call["body"], "instance_id": "sender",
+        })), mission_id="m",
+    )
+    with pytest.raises(ContextError):
+        context.assemble(
+            foreign_call, task, source_refs=[copy_ref], control_ref=control,
+            archived_tool_turn_refs=[response], allowance=8000,
+            estimate_tokens=len,
+        )
+    use_ref = context._source_status(store.get(**copy_ref))["current_source_use_ref"]
+
+    def revoke(tx):
+        prior = tx.get(**use_ref)
+        return ref(tx.put(prior["kind"], prior["id"], {
+            **prior["body"], "allowed_uses": [], "policy_status": "revoked",
+        }, expected_version=prior["version"]))
+
+    store.transact("revoke-zero-new-source", {}, revoke, mission_id="m")
+    pack, index = _next_input(context, task, copy_ref, control, call, response)
+    assert "last_checked_window" not in index
+    assert "progress_feedback" not in canonical(pack.messages)
 
 
 @pytest.mark.parametrize("legacy,altered_section", [

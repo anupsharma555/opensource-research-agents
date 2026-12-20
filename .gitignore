@@ -32,6 +32,7 @@ THREADS.md
 .session-handoffs/
 .codex/BACKLOG.md
 .vscode/
+/opensource-research-agents.und/
 
 # Reproducible build outputs (lockfiles and generated contract sources are tracked)
 node_modules/

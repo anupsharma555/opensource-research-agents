@@ -1,14 +1,12 @@
-"""Saved model inputs reuse static prefixes without changing active tool access."""
+"""Role-first instructions preserve tool ordering and saved request identity."""
 
 from __future__ import annotations
 
-import copy
 import json
 
 from ora.contracts.models import LiveStartRequest
 from ora.coordination.board import ref
-from ora.mission.skill_activation import CALLABILITY_GUIDANCE
-from ora.models.token_estimate import encode_context_token_ids, estimate_request_tokens
+from ora.models.token_estimate import encode_context_token_ids
 from ora.state.store import canonical
 from tests.mission.test_service import service
 
@@ -26,18 +24,6 @@ def _prepared(host, run_id: str, alias: str) -> tuple[dict, dict, dict]:
     )
     packet = json.loads(host.store.read_blob(intent["body"]["blob"]["sha256"]))
     return packet, call, intent
-
-
-def _prior_layout(packet: dict) -> dict:
-    """Restore the former developer identity and alphabetical tool presentation."""
-    prior = copy.deepcopy(packet)
-    parts = prior["messages"][0]["content"].split("\n\n")
-    identities = [part for part in parts if part.startswith("You are ")]
-    assert len(identities) == 1
-    parts.remove(identities[0])
-    prior["messages"][0]["content"] = "\n\n".join([identities[0], *parts])
-    prior["tools"].sort(key=lambda tool: tool["function"]["name"])
-    return prior
 
 
 def _common_prefix(left: str, right: str) -> int:
@@ -66,7 +52,7 @@ def test_serialized_peer_prefix_keeps_role_and_exact_callable_set(tmp_path, monk
         for packet, call, identity in ((sage, sage_call, "You are Sage,"),
                                        (mxra, mxra_call, "You are Mxra,")):
             parts = packet["messages"][0]["content"].split("\n\n")
-            assert parts[0] == CALLABILITY_GUIDANCE
+            assert parts[0].startswith(identity)
             assert sum(part.startswith(identity) for part in parts) == 1
             assert next(i for i, part in enumerate(parts) if part.startswith(identity)) < next(
                 i for i, part in enumerate(parts)
@@ -80,22 +66,10 @@ def test_serialized_peer_prefix_keeps_role_and_exact_callable_set(tmp_path, monk
             assert call["body"]["exposed_tools"] == sorted(names)
             assert set(names) < set(call["body"]["permitted_tools"])
             assert "invite_peer" not in names
-            prior = _prior_layout(packet)
-            assert sorted(parts) == sorted(prior["messages"][0]["content"].split("\n\n"))
-            assert {tool["function"]["name"]: tool for tool in packet["tools"]} == {
-                tool["function"]["name"]: tool for tool in prior["tools"]
-            }
-            assert estimate_request_tokens(canonical(packet).encode()).tokens == (
-                estimate_request_tokens(canonical(prior).encode()).tokens
-            )
-
-        old_sage, old_mxra = _prior_layout(sage), _prior_layout(mxra)
-        assert _common_prefix(canonical(sage["messages"]), canonical(mxra["messages"])) > (
-            _common_prefix(canonical(old_sage["messages"]), canonical(old_mxra["messages"]))
-            + 250
-        )
+        def alphabetical(packet):
+            return sorted(packet["tools"], key=lambda tool: tool["function"]["name"])
         assert _common_prefix(canonical(sage["tools"]), canonical(mxra["tools"])) > (
-            _common_prefix(canonical(old_sage["tools"]), canonical(old_mxra["tools"]))
+            _common_prefix(canonical(alphabetical(sage)), canonical(alphabetical(mxra)))
         )
         assert sage["messages"][1] == mxra["messages"][1]  # Same selected source packet.
 

@@ -1,0 +1,37 @@
+{
+  "schema": "ora.runtime_skill.example.v1",
+  "synthetic": true,
+  "scenario": "A fictional research peer is asked whether a program caused fewer admissions. This is a conceptual teaching fixture, not a real tool trace or scientific finding.",
+  "input": {
+    "task": "Assess whether the fictional before-and-after result supports a causal claim.",
+    "known_limit": "The supplied summary reports fewer admissions after launch but does not describe a concurrent comparison.",
+    "next_evidence_gap": "Inspect the methods passage for the design and comparator."
+  },
+  "illustrative_sequence": [
+    {
+      "step": "authorized_action",
+      "action": "Use the host-granted read_source_window capability for the permitted source copy and requested methods locator.",
+      "boundary": "The attached schema and current source permission determine the actual arguments; this example does not grant the tool."
+    },
+    {
+      "step": "host_returned_error",
+      "synthetic_feedback": "The requested locator is stale for this source version; no passage was returned.",
+      "interpretation": "This error provides no evidence for or against the causal claim."
+    },
+    {
+      "step": "adjusted_action",
+      "action": "Inspect the current permitted source navigation and request its valid methods window instead of repeating the stale locator."
+    },
+    {
+      "step": "host_returned_result",
+      "synthetic_feedback": "Source copy synthetic-study, version 2, Methods paragraph 3: admissions were compared before and after launch; no concurrent control group was included.",
+      "boundary": "This passage is synthetic and would require an actual permitted source read in a real mission."
+    },
+    {
+      "step": "source_support_check",
+      "decision": "Report an observed before-and-after decrease and the absent concurrent comparator; do not say the program caused the decrease.",
+      "before_publication": "Compare the draft's exact claim with the inspected passage, retain its version and locator, and state the causal limit. Existing publication tools own any accepted result."
+    }
+  ],
+  "execution_boundary": "Only the host can return observations and execute tools. This example is synthetic guidance, not a saved run, tool receipt, permission grant, or accepted report."
+}

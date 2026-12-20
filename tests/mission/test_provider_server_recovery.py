@@ -13,7 +13,9 @@ import pytest
 from ora.contracts.models import LiveStartRequest
 from ora.coordination.board import ref
 from ora.mission import MissionService
+from ora.mission.service import MODEL_SERVER_RETRY_LIMIT, _model_server_retry_delay
 from tests.mission.test_service import ROOT, answer, drain, revoke_source, service
+from tests.mission.test_user_input_delivery import _command
 
 
 def _failed_call(
@@ -64,6 +66,46 @@ def _failed_call(
     control = host._control(run.run_id, "agent-synthesis")
     work = host._work_for(control)
     return host, run.run_id, control, work, cap, failed, packets, source_ref
+
+
+def test_invalid_tool_call_charges_usage_and_retries_without_running_tool(tmp_path, monkeypatch):
+    packets = []
+
+    def transport(request, *, timeout):
+        packets.append(json.loads(request.data))
+        response = answer("Synthetic answer after retry.", len(packets))
+        if len(packets) == 1:
+            response.payload["choices"] = [{
+                "finish_reason": "tool_calls",
+                "message": {"role": "assistant", "tool_calls": {"malformed": True}},
+            }]
+        return response
+
+    host = service(tmp_path, monkeypatch, transport)
+    try:
+        run = host.start(LiveStartRequest(
+            request_id="invalid-tool-recovery",
+            question="Summarize this synthetic evidence.",
+            evidence_text="Synthetic retained evidence.",
+            agent_ids=["agent-synthesis"],
+        ))
+        drain(host, run.run_id, limit=30)
+        assert host.state(run.run_id).snapshot.mission.status == "completed"
+        assert len(packets) == 2
+        assert "invalid_tool_call_retry" in json.dumps(packets[1]["messages"])
+        receipts = host.store.records("model_response_receipt")
+        failed = next(r for r in receipts if r["body"]["status"] == "failed")
+        assert failed["body"]["error_kind"] == "invalid_tool_calls"
+        original_call = failed["body"]["call_ref"]["id"]
+        capacity = next(r["body"] for r in host.store.records("capacity_operation")
+                        if r["body"].get("call_id") == original_call)
+        assert capacity["attempts"][-1]["charged_tokens"] == 11
+        assert capacity["attempts"][-1]["usage_known"] is True
+        assert not any(r["body"]["spec"].get("call_id") == original_call
+                       and r["body"]["spec"]["kind"] == "compute"
+                       for r in host.store.records("executor_work"))
+    finally:
+        host.close()
 
 
 def test_native_500_restart_creates_fresh_ordinary_decision_with_current_source_use(
@@ -258,5 +300,59 @@ def test_repeated_captured_5xx_uses_later_backoff_without_global_round_cutoff(
         assert len(packets) == 3
         assert observed_streaks[2] > observed_streaks[1] + 1
         assert len({item["id"] for item in host.store.records("model_request_intent")}) == 3
+    finally:
+        host.close()
+
+
+def test_server_retry_wait_is_stable_and_respects_retry_after():
+    first = _model_server_retry_delay(1, "synthetic-receipt")
+    assert 2 <= first <= 2.4
+    assert first == _model_server_retry_delay(1, "synthetic-receipt")
+    assert 4 <= _model_server_retry_delay(2, "synthetic-receipt") <= 4.8
+    assert MODEL_SERVER_RETRY_LIMIT >= 1
+
+
+def test_captured_server_retry_exhaustion_waits_for_new_user_direction(
+    tmp_path, monkeypatch,
+):
+    host, run_id, control, work, cap, _failed, packets, _ = _failed_call(
+        tmp_path, monkeypatch, status=500,
+    )
+    try:
+        anchor = {"response_ref": control["body"].get("response_ref"),
+                  "proposal_ref": control["body"].get("proposal_ref")}
+        host._update_control(
+            control, provider_server_failure_streak=MODEL_SERVER_RETRY_LIMIT,
+            provider_server_failure_anchor=anchor,
+        )
+        control = host._control(run_id, "agent-synthesis")
+        assert host._repair_server_failure(control, work, cap)
+        held = host._control(run_id, "agent-synthesis")
+        assert held["body"]["phase"] == "waiting"
+        assert held["body"]["work_id"] is None
+        assert held["body"]["retry_at"] is None
+        assert held["body"]["feedback"]["status"] == "provider_transient_retries_exhausted"
+        assert not host._resume_explicit_wait(held)
+        assert len(packets) == 1
+
+        host.close()
+        host = MissionService(
+            ROOT, tmp_path, model_session=host.session,
+            execution_mode="offline_test", start_supervisor=False,
+        )
+        host._drive_run(host._run(run_id))
+        assert host._control(run_id, "agent-synthesis")["body"]["phase"] == "waiting"
+        assert len(packets) == 1
+
+        host.submit_user_input(_command(
+            host, run_id, "Synthetic direction after the provider retry hold.",
+        ))
+        assert host._resume_explicit_wait(host._control(run_id, "agent-synthesis"))
+        resumed = host._control(run_id, "agent-synthesis")
+        assert resumed["body"]["phase"] == "ready_model"
+        assert resumed["body"]["provider_server_failure_streak"] == 0
+        drain(host, run_id, limit=30)
+        assert host.state(run_id).snapshot.mission.status == "completed"
+        assert len(packets) == 2
     finally:
         host.close()

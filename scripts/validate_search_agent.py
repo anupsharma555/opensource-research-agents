@@ -46,7 +46,9 @@ def _atomic_json(path: Path, value: dict) -> None:
 
 
 def freeze(root: Path, folder: Path, run_id: str, credential_profile: str = "primary", *,
-           share_provider_limits: bool = False) -> dict:
+           share_provider_limits: bool = False,
+           enable_credential_failover: bool = False,
+           actor_routes: bool = False) -> dict:
     """Snapshot the full normal roles/skills/code; no reduced capability menu."""
     runtime = folder / "runtime"
     hashes = {}
@@ -65,10 +67,27 @@ def freeze(root: Path, folder: Path, run_id: str, credential_profile: str = "pri
         raise ValueError("Select Primary or Backup explicitly")
     for name in ("primary", "backup"):
         policy["profiles"].setdefault(name, {}).update(
-            enabled=name == credential_profile,
-            allowed_run_ids=[run_id] if name == credential_profile else [],
+            enabled=name == credential_profile or enable_credential_failover,
+            allowed_run_ids=[run_id] if name == credential_profile or enable_credential_failover else [],
         )
     _atomic_json(runtime / PROFILE, policy)
+    gemini_original = None
+    if actor_routes:
+        gemini_path = root / ".local/gemini-credential-profiles.json"
+        try:
+            gemini_original = gemini_path.read_bytes()
+            gemini_policy = json.loads(gemini_original)
+            profiles = gemini_policy["profiles"]
+            if (type(profiles) is not dict or set(profiles) != {"primary", "backup"}
+                    or any(type(profiles[name]) is not dict
+                           or type(profiles[name].get("enabled")) is not bool
+                           for name in profiles)):
+                raise ValueError("Gemini profile shape is invalid")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError("Actor-routed Groq case needs a verified Gemini profile map") from exc
+        for profile in profiles.values():
+            profile["enabled"] = False
+        _atomic_json(runtime / ".local/gemini-credential-profiles.json", gemini_policy)
     if share_provider_limits:
         # Independent live cases share verified numeric packing observations,
         # not research state, active reservations or credential settings.
@@ -78,6 +97,8 @@ def freeze(root: Path, folder: Path, run_id: str, credential_profile: str = "pri
     if (root / ".env").exists():
         (runtime / ".env").symlink_to(root / ".env")
     manifest = {"files": hashes, "original_profile_sha256": hashlib.sha256(original).hexdigest() if original else None,
+                "original_gemini_profile_sha256": (hashlib.sha256(gemini_original).hexdigest()
+                                                   if gemini_original is not None else None),
                 "runtime_profile": policy, "original_profile_changed": False,
                 "driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     _atomic_json(folder / "source-manifest.json", manifest)
@@ -138,10 +159,92 @@ def _verify_saved_model_bindings(host, run_id: str, resolver) -> None:
         if config is None:
             raise ValueError("Saved peer call lacks its model configuration")
         selected = resolver(run, alias, prior_configuration=config)
-        if any(config["body"].get(key) != selected[key] for key in (
-            "provider", "endpoint", "model_id", "settings", "reasoning_settings"
-        )):
+        saved_settings = config["body"].get("settings")
+        expected_settings = selected["settings"]
+        settings_match = (saved_settings == expected_settings if not
+                          host._credential_failover_policy(run_id) else
+                          isinstance(saved_settings, dict) and {
+                              key: value for key, value in saved_settings.items()
+                              if key not in {"credential_profile", "quota_domain"}
+                          } == {
+                              key: value for key, value in expected_settings.items()
+                              if key not in {"credential_profile", "quota_domain"}
+                          })
+        if (not settings_match or any(config["body"].get(key) != selected[key] for key in (
+            "provider", "endpoint", "model_id", "reasoning_settings"
+        ))):
             raise ValueError("Saved peer call differs from pinned model selection")
+
+
+def _all_open_model_work_daily_held(host, run_id: str, now: float) -> bool:
+    """Stop observing only when every open branch needs a held model lane."""
+    from ora.mission.model_bindings import resolve_agent_model
+
+    run = host._run(run_id)
+    if host._credential_failover_policy(run_id) is None:
+        return False
+    controls = [item for item in host._controls(run_id) if item["body"].get(
+        "phase",
+    ) not in {"done", "deferred", "cancelled"}]
+    if not controls:
+        return False
+
+    for control in controls:
+        body = control["body"]
+        retry_at = body.get("retry_at")
+        capacity_wait_until = body.get("capacity_wait_until")
+        held_retry = (
+            body.get("phase") == "retry_at"
+            and body.get("work_id") is None
+            and type(retry_at) in {int, float} and math.isfinite(retry_at)
+            and retry_at > now
+            and body.get("waiting_reason")
+            == "Both credential lanes reached a confirmed daily model limit"
+        )
+        waiting_model = (
+            body.get("phase") == "pending_model"
+            and body.get("waiting_reason")
+            == "Waiting for the provider's saved capacity or retry interval"
+            and body.get("work_id") is not None
+            and type(capacity_wait_until) in {int, float}
+            and math.isfinite(capacity_wait_until)
+            and capacity_wait_until > now
+        )
+        if not (held_retry or waiting_model):
+            return False
+        model_id = resolve_agent_model(run["body"], body["alias"])["model_id"]
+        selected = host._effective_credential(run, model_id)
+        alternate = host.credential_profiles.verified_failover_target(
+            selected["credential_profile"], run_id,
+        )
+        if alternate is None or alternate["quota_domain"] == selected["quota_domain"]:
+            return False
+        if any(
+            (hold := host._daily_exhaustion(lane["quota_domain"], model_id)) is None
+            or hold["body"].get("eligible_after", 0) <= now
+            for lane in (selected, alternate)
+        ):
+            return False
+        if held_retry:
+            continue
+        work = host._work_for(control)
+        if work is None or work["body"].get("phase") != "pending":
+            return False
+        spec = host.executor._spec_from(work)
+        if (spec.kind != "model" or spec.run_id != run_id
+                or spec.actor_id != body["actor_id"]
+                or spec.work_id != body["work_id"]):
+            return False
+        config = host.store.get(**spec.configuration_ref)
+        capacity = host.capacity.get(host.executor._capacity_id(spec))
+        if (config is None or config["body"].get("model_id") != model_id
+                or capacity is None or capacity.get("phase") != "waiting"
+                or capacity.get("wake_at") != body["capacity_wait_until"]
+                or any(capacity.get(key) is not False for key in (
+                    "reservation", "local_active", "external_active",
+                ))):
+            return False
+    return True
 
 
 def _resume_source_unchanged(lineage: dict) -> bool:
@@ -153,6 +256,8 @@ def _resume_source_unchanged(lineage: dict) -> bool:
         for name, expected in lineage["protected_sha256"].items():
             if name == "private_profile":
                 path = source / "runtime" / PROFILE
+            elif name == "private_gemini_profile":
+                path = source / "runtime" / ".local/gemini-credential-profiles.json"
             elif name in {"case.json", "budget.json", "observation.json",
                           "source-manifest.json", "cumulative-budget.json",
                           "prior-cumulative-budget.json",
@@ -176,7 +281,8 @@ def _prior_accounting(budget: dict) -> dict:
     if known + unknown != budget["planned_tokens"]:
         raise ValueError("Stopped case token accounting is inconsistent")
     return {
-        "model_http_attempts": len(attempts),
+        "model_http_attempts": sum(item.get("state") != "pre_http_no_effect"
+                                   for item in attempts),
         "retrieval_http_attempts": len(budget["retrieval_attempts"]),
         "known_model_tokens": known,
         "unknown_model_reservations": unknown,
@@ -235,7 +341,7 @@ def _captured_daily_429(state: Path, attempt: dict, receipt: dict) -> bool:
 
 
 def _controller_segment(budget: dict, controller: float, total: float) -> dict:
-    return {"model_attempts": len(budget["model_attempts"]),
+    return {"model_attempts": _prior_accounting(budget)["model_http_attempts"],
             "retrieval_attempts": len(budget["retrieval_attempts"]),
             "started_at": budget["started_at"],
             "controller_elapsed_seconds": controller,
@@ -251,12 +357,317 @@ _RECOVERED_TOOL_ERRORS = {
     "missing_required_argument": "provider_rejected_missing_required_argument",
 }
 
+_RECOVERED_SERVER_ERRORS = {500, 502, 503, 504}
+
+
+def _captured_server_failure_ok(
+    state: Path, item: dict, *, run_id: str, mission_id: str,
+    credential_profile: str, responses: list[tuple[str, dict]],
+    dispatches: list[tuple[str, dict]], intents: list[tuple[str, dict]],
+    calls: list[tuple[str, dict]], configurations: list[tuple[str, dict]],
+    works: list[tuple[str, dict]], capacities: list[tuple[str, dict]],
+    attempts: list[tuple[str, dict]], controls: list[tuple[str, dict]],
+    server_recoveries: list[tuple[str, dict, str, int, dict, str]],
+    control_heads: dict[str, tuple[int, str]],
+    response_created_at: dict[str, str], tool_results: list[tuple[str, dict]],
+    terminal: bool,
+) -> bool:
+    """Recognize a captured local-function 5xx after exact host reconciliation.
+
+    A failed provider call is never replayed. This only admits a fresh host
+    decision after its saved backoff, with unknown usage still reserved by the
+    controller ledger. Native browser requests have an uncertain remote effect.
+    """
+    status = item.get("status")
+    request_sha = item.get("request_sha256")
+    response_sha = item.get("response_sha256")
+    if (status not in _RECOVERED_SERVER_ERRORS or item.get("state") != "observed"
+            or item.get("actual_tokens") is not None
+            or item.get("native_browser_search") is not False
+            or type(item.get("estimated_input_tokens")) is not int
+            or item["estimated_input_tokens"] < 0
+            or type(item.get("output_reservation")) is not int
+            or item["output_reservation"] < 1
+            or item.get("planned_tokens") != item["estimated_input_tokens"]
+            + item["output_reservation"]
+            or not isinstance(request_sha, str) or not isinstance(response_sha, str)
+            or re.fullmatch(r"[a-f0-9]{64}", request_sha) is None
+            or re.fullmatch(r"[a-f0-9]{64}", response_sha) is None):
+        return False
+
+    matching = [(identifier, body) for identifier, body in responses
+                if body.get("request_sha256") == request_sha
+                and body.get("mission_id") == mission_id]
+    if len(matching) != 1:
+        return False
+    receipt_id, receipt = matching[0]
+    receipt_ref = {"kind": "model_response_receipt", "id": receipt_id, "version": 1}
+    intent_ref = receipt.get("intent_ref")
+    call_ref = receipt.get("call_ref")
+    config_ref = receipt.get("configuration_ref")
+    if (not all(type(pointer) is dict
+                and set(pointer) == {"kind", "id", "version"}
+                and isinstance(pointer["id"], str) and bool(pointer["id"])
+                and type(pointer["version"]) is int and pointer["version"] == 1
+                for pointer in (intent_ref, call_ref, config_ref))
+            or intent_ref.get("kind") != "model_request_intent"
+            or call_ref.get("kind") != "agent_call"
+            or config_ref.get("kind") != "agent_configuration"):
+        return False
+    intent = dict(intents).get(intent_ref["id"])
+    call = dict(calls).get(call_ref["id"])
+    config = dict(configurations).get(config_ref["id"])
+    dispatch = dict(dispatches).get(f"model-dispatch:{intent_ref['id']}")
+    matching_work = [(identifier, body) for identifier, body in works
+                     if isinstance(body.get("spec"), dict)
+                     and body["spec"].get("call_id") == call_ref["id"]]
+    work_id, work = matching_work[0] if len(matching_work) == 1 else (None, None)
+    capacity = (dict(capacities).get(work_id.replace("executor-work:", "executor-cap:", 1))
+                if isinstance(work_id, str) and work_id.startswith("executor-work:")
+                else None)
+    attempt = (dict(attempts).get(receipt.get("attempt_id"))
+               if isinstance(receipt.get("attempt_id"), str) else None)
+    spec = work.get("spec") if isinstance(work, dict) else None
+    cap_attempts = capacity.get("attempts") if isinstance(capacity, dict) else None
+    if (not all(isinstance(value, dict) for value in (
+            intent, call, config, dispatch, work, capacity, attempt, spec))
+            or receipt.get("status") != "failed"
+            or receipt.get("error_kind") != "http_error"
+            or receipt.get("http_status") != status
+            or receipt.get("response_sha256") != response_sha
+            or receipt.get("usage") != {}
+            or receipt.get("finish_reason") is not None
+            or receipt.get("response_id") is not None
+            or receipt.get("credential_profile") != credential_profile
+            or receipt.get("mission_id") != mission_id
+            or not isinstance(spec.get("proposal_ref"), dict)
+            or receipt.get("task_id") != spec["proposal_ref"].get("id")
+            or receipt.get("request_sha256") != request_sha
+            or dispatch.get("status") != "captured"
+            or dispatch.get("receipt_ref") != receipt_ref
+            or dispatch.get("intent_ref") != intent_ref
+            or dispatch.get("call_ref") != call_ref
+            or dispatch.get("request_sha256") != request_sha
+            or dispatch.get("mission_id") != mission_id
+            or dispatch.get("credential_profile") != credential_profile
+            or dispatch.get("quota_domain") != receipt.get("quota_domain")
+            or intent.get("call_ref") != call_ref
+            or intent.get("configuration_ref") != config_ref
+            or intent.get("attempt_id") != receipt.get("attempt_id")
+            or intent.get("request_sha256") != request_sha
+            or intent.get("mission_id") != mission_id
+            or intent.get("task_id") != receipt.get("task_id")
+            or intent.get("phase") != "collect"
+            or intent.get("credential_profile") != credential_profile
+            or intent.get("quota_domain") != receipt.get("quota_domain")
+            or call.get("configuration_id") != config_ref["id"]
+            or call.get("configuration_sha256") != config.get("configuration_sha256")
+            or intent.get("configuration_sha256") != config.get("configuration_sha256")
+            or call.get("model_id") != config.get("model_id")
+            or call.get("provider") != config.get("provider")
+            or call.get("endpoint") != config.get("endpoint")
+            or call.get("settings") != config.get("settings")
+            or call.get("reasoning_settings") != config.get("reasoning_settings")
+            or not isinstance(call.get("settings"), dict)
+            or not isinstance(call.get("reasoning_settings"), dict)
+            or call.get("mission_id") != mission_id
+            or call.get("instance_id") != intent.get("instance_id")
+            or call.get("task_id") != intent.get("task_id")
+            or call.get("attempt_id") != receipt.get("attempt_id")
+            or call.get("settings", {}).get("credential_profile") != credential_profile
+            or call.get("settings", {}).get("quota_domain") != receipt.get("quota_domain")
+            or spec.get("kind") != "model" or spec.get("handler_id") != "mission-model"
+            or spec.get("mission_id") != mission_id or spec.get("run_id") != run_id
+            or spec.get("call_id") != call_ref["id"] or spec.get("call_version") != 1
+            or spec.get("configuration_ref") != config_ref
+            or spec.get("attempt_id") != receipt.get("attempt_id")
+            or spec.get("actor_id") != call.get("instance_id")
+            or spec["proposal_ref"].get("id") != call.get("task_id")
+            or work.get("mission_id") != mission_id or work.get("phase") != "pending"
+            or work.get("receipt_ref") is not None or work.get("result_ref") is not None
+            or capacity.get("kind") != "model" or capacity.get("phase") != "failed"
+            or capacity.get("mission_id") != mission_id or capacity.get("run_id") != run_id
+            or capacity.get("call_id") != call_ref["id"]
+            or capacity.get("task_id") != call.get("task_id")
+            or capacity.get("attempt_id") != receipt.get("attempt_id")
+            or capacity.get("reservation") is not False
+            or capacity.get("local_active") is not False
+            or capacity.get("external_active") is not False
+            or capacity.get("output_ref") is not None
+            or not isinstance(cap_attempts, list) or len(cap_attempts) != 1
+            or not isinstance(cap_attempts[-1], dict)
+            or cap_attempts[-1].get("status") != "failed"
+            or cap_attempts[-1].get("usage_known") is not False
+            or cap_attempts[-1].get("output_usage_known") is not False
+            or cap_attempts[-1].get("charged_tokens")
+            != cap_attempts[-1].get("reserved_tokens")
+            or cap_attempts[-1].get("charged_output_tokens")
+            != cap_attempts[-1].get("reserved_output_tokens")
+            or not isinstance(capacity.get("request_token_estimate"), dict)
+            or not isinstance(intent.get("request_token_estimate"), dict)
+            or capacity["request_token_estimate"].get("intent_ref") != intent_ref
+            or capacity.get("request_token_estimate", {}).get("request_sha256") != request_sha
+            or capacity.get("request_token_estimate", {}).get("tokens")
+            != intent.get("request_token_estimate", {}).get("tokens")
+            or item.get("estimated_input_tokens")
+            != intent.get("request_token_estimate", {}).get("tokens")
+            or item.get("output_reservation") != spec.get("output_reservation_tokens")
+            or item.get("output_reservation") != capacity.get("output_reservation_tokens")
+            or item.get("output_reservation")
+            != cap_attempts[-1].get("reserved_output_tokens")
+            or attempt.get("status") != "failed"
+            or attempt.get("call_ref") != call_ref
+            or attempt.get("configuration_ref") != config_ref
+            or attempt.get("mission_id") != mission_id
+            or attempt.get("run_id") != run_id
+            or attempt.get("task_id") != call.get("task_id")
+            or attempt.get("report_ref") is not None
+            or any(result.get("response_ref") == receipt_ref for _, result in tool_results)):
+        return False
+
+    def blob(pointer: object) -> bytes | None:
+        if (type(pointer) is not dict or set(pointer) != {"sha256", "size"}
+                or type(pointer.get("size")) is not int or pointer["size"] < 1
+                or not isinstance(pointer.get("sha256"), str)
+                or re.fullmatch(r"[a-f0-9]{64}", pointer["sha256"]) is None):
+            return None
+        path = state / "objects" / pointer["sha256"]
+        if not path.is_file() or path.is_symlink():
+            return None
+        raw = path.read_bytes()
+        return raw if len(raw) == pointer["size"] and hashlib.sha256(raw).hexdigest() == (
+            pointer["sha256"]
+        ) else None
+
+    request_raw = blob(intent.get("blob"))
+    response_raw = blob(receipt.get("blob"))
+    try:
+        request = json.loads(request_raw) if request_raw is not None else None
+        response = json.loads(response_raw) if response_raw is not None else None
+        observed_at = datetime.fromisoformat(
+            response_created_at[receipt_id].replace("Z", "+00:00")
+        ).timestamp()
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+    if (not isinstance(request, dict) or not isinstance(response, dict)
+            or hashlib.sha256(request_raw).hexdigest() != request_sha
+            or request.get("model") != call.get("model_id")
+            or item.get("model") != request.get("model")
+            or request.get("max_completion_tokens") != item["output_reservation"]
+            or request.get("max_completion_tokens")
+            != call["settings"].get("max_completion_tokens")
+            or request.get("reasoning_effort")
+            != call.get("reasoning_settings", {}).get("reasoning_effort")
+            or any(request.get(key) != value for key, value in
+                   call.get("reasoning_settings", {}).items()
+                   if key in {"include_reasoning", "reasoning_format"})
+            or request.get("stream") is not False
+            or request.get("stream") != call["settings"].get("stream")
+            or request.get("tool_choice") != "auto"
+            or request.get("parallel_tool_calls") is not False
+            or not isinstance(request.get("tools"), list)
+            or any(not isinstance(tool, dict) or tool.get("type") != "function"
+                   for tool in request["tools"])
+            or set(response) != {"content", "provider_error", "tool_calls"}
+            or response.get("content") is not None
+            or response.get("tool_calls") != []
+            or not isinstance(response.get("provider_error"), dict)
+            or not math.isfinite(observed_at)):
+        return False
+    matching_controls = [(identifier, body) for identifier, body in controls
+                         if body.get("mission_id") == mission_id
+                         and body.get("run_id") == run_id
+                         and body.get("task_id") == call.get("task_id")
+                         and body.get("actor_id") == call.get("instance_id")]
+    if len(matching_controls) != 1:
+        return False
+    control_id, current_control = matching_controls[0]
+    recovery_id = f"mission-provider-server-recovery:{receipt_id}"
+    recovered = [(operation_result, version, body, created_at)
+                 for operation_id, operation_result, identifier, version, body, created_at
+                 in server_recoveries if operation_id == recovery_id
+                 and identifier == control_id]
+    if len(recovered) != 1:
+        return False
+    operation_result, version, body, created_at = recovered[0]
+    if operation_result != {"kind": "mission_task_control", "id": control_id,
+                            "version": version}:
+        return False
+    try:
+        recovery_at = datetime.fromisoformat(created_at.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(recovery_at) or recovery_at < observed_at:
+        return False
+    if terminal:
+        head = control_heads.get(control_id)
+        if (not isinstance(head, tuple) or len(head) != 2
+                or type(head[0]) is not int or not isinstance(head[1], str)):
+            return False
+        if current_control == body:
+            if head[0] != version:
+                return False
+        else:
+            advanced = {**body, "phase": "ready_model", "work_id": None,
+                        "waiting_reason": None}
+            try:
+                head_at = datetime.fromisoformat(
+                    head[1].replace("Z", "+00:00")
+                ).timestamp()
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if (body.get("phase") != "retry_at"
+                    or type(body.get("retry_at")) not in {int, float}
+                    or current_control != advanced
+                    or head[0] != version + 1
+                    or not math.isfinite(head_at)
+                    or head_at < body.get("retry_at", float("inf"))):
+                return False
+    feedback = body.get("feedback")
+    if not isinstance(feedback, dict):
+        return False
+    retry_after = receipt.get("retry_after_seconds")
+    if (type(retry_after) not in {int, float} or not math.isfinite(retry_after)
+            or retry_after < 0):
+        retry_after = 0
+    return bool(
+        body.get("phase") in {"retry_at", "ready_model"}
+        and body.get("work_id") is None and body.get("tool_call") is None
+        and body.get("call_ref") == call_ref
+        and body.get("waiting_reason")
+        == "Captured provider HTTP 5xx; fresh decision follows saved backoff"
+        and type(body.get("retry_at")) in {int, float}
+        and math.isfinite(body["retry_at"])
+        and type(body.get("provider_server_failure_streak")) is int
+        and body["provider_server_failure_streak"] >= 1
+        and body.get("provider_server_failure_anchor") == {
+            "response_ref": body.get("response_ref"),
+            "proposal_ref": body.get("proposal_ref"),
+        }
+        and abs(body["retry_at"] - observed_at - max(
+            min(60.0, float(2 ** min(body["provider_server_failure_streak"], 6))),
+            retry_after,
+        )) < 1
+        and feedback.get("status") == "provider_transient_failure"
+        and feedback.get("http_status") == status
+        and feedback.get("usage") == "unknown"
+        and feedback.get("remote_browser_effect") == "not_selected"
+    )
+
 _PENDING_REQUIRED_TYPE_ERROR = re.compile(
     r"^(?:Tool call validation failed: )?(?:tool call validation failed: )?"
     r"parameters for tool (?P<tool>[A-Za-z_][A-Za-z0-9_]*) did not match schema: "
     r"errors: \[`/(?P<field>[A-Za-z_][A-Za-z0-9_]*)`: expected "
     r"(?P<expected>array|object|string|integer|number|boolean), but got "
     r"(?P<observed>array|object|string|integer|number|boolean|null)\]$",
+    re.IGNORECASE,
+)
+
+_PENDING_SCOPE_COMPLETION_SHAPE_ERROR = re.compile(
+    r"(?:tool call validation failed: )?tool call validation failed: "
+    r"parameters for tool publish_result did not match schema: errors: "
+    r"\[`/scope_completion`: missing properties: 'decisions', "
+    r"`/scope_completion`: additionalProperties 'status' not allowed\]$",
     re.IGNORECASE,
 )
 
@@ -385,7 +796,12 @@ def _recognized_tool_validation_repair(
         elif message == (
             "Failed to call a function. Please adjust your prompt. "
             "See 'failed_generation' for more details."
-        ):
+        ) or (isinstance(message, str)
+              and _PENDING_SCOPE_COMPLETION_SHAPE_ERROR.fullmatch(message)):
+            scope_shape = message != (
+                "Failed to call a function. Please adjust your prompt. "
+                "See 'failed_generation' for more details."
+            )
             pointer = rejection.get("failed_generation_ref")
             if (not isinstance(pointer, dict) or set(pointer) != {"kind", "id", "version"}
                     or pointer["kind"] != "restricted_failed_generation"
@@ -435,7 +851,24 @@ def _recognized_tool_validation_repair(
             keyed_tools = {item["function"].get("name"): item for item in actual_tools}
             if keyed_tools != expected_tools:
                 return None
-            expected_feedback = {"status": "provider_rejected_malformed_tool_generation"}
+            if scope_shape:
+                publish = call["permitted_tools"].get("publish_result")
+                parameters = publish.get("schema") if isinstance(publish, dict) else None
+                scope = (parameters.get("properties", {}).get("scope_completion")
+                         if isinstance(parameters, dict) else None)
+                if (not isinstance(scope, dict)
+                        or set(scope.get("type", [])) != {"object", "null"}
+                        or scope.get("additionalProperties") is not False
+                        or set(scope.get("required", [])) != {"reason", "decisions"}
+                        or not isinstance(scope.get("properties"), dict)
+                        or scope["properties"].get("reason", {}).get("type") != "string"
+                        or scope["properties"].get("decisions", {}).get("type") != "array"
+                        or "status" in scope["properties"]):
+                    return None
+            expected_feedback = {"status": (
+                "provider_rejected_scope_completion_shape" if scope_shape else
+                "provider_rejected_malformed_tool_generation"
+            )}
         else:
             return None
     except (OSError, KeyError, TypeError, ValueError, UnicodeDecodeError, AttributeError):
@@ -450,6 +883,23 @@ def _recognized_tool_validation_repair(
     spec = work["spec"]
     cap_id = "executor-cap:" + work_id.removeprefix("executor-work:")
     cap = dict(capacities).get(cap_id)
+    output_reservation = spec.get("output_reservation_tokens")
+    output_charge_ok = bool(
+        isinstance(cap, dict) and isinstance(cap.get("attempts"), list)
+        and cap["attempts"] and isinstance(cap["attempts"][-1], dict)
+        and (
+            type(output_reservation) is int
+            and output_reservation == last.get("output_reservation")
+            and cap["attempts"][-1].get("charged_output_tokens") == output_reservation
+            and cap["attempts"][-1].get("reserved_output_tokens") == output_reservation
+            or output_reservation is None
+            and "output_reservation_tokens" not in spec
+            and "charged_output_tokens" not in cap["attempts"][-1]
+            and "reserved_output_tokens" not in cap["attempts"][-1]
+            and config.get("settings", {}).get("max_completion_tokens")
+            == last.get("output_reservation")
+        )
+    )
     matching_control = [(identifier, body) for identifier, body in controls
                         if body.get("run_id") == run_id and body.get("actor_id")
                         == spec.get("actor_id") and body.get("task_id") == call["task_id"]]
@@ -472,8 +922,7 @@ def _recognized_tool_validation_repair(
             or type(last.get("planned_tokens")) is not int
             or type(spec.get("estimated_tokens")) is not int
             or spec["estimated_tokens"] < last["estimated_input_tokens"]
-            or type(spec.get("output_reservation_tokens")) is not int
-            or spec["output_reservation_tokens"] != last["output_reservation"]
+            or not output_charge_ok
             or last["planned_tokens"] != (
                 last["estimated_input_tokens"] + last["output_reservation"]
             )
@@ -481,10 +930,6 @@ def _recognized_tool_validation_repair(
             != spec["estimated_tokens"]
             or cap["attempts"][-1].get("reserved_tokens")
             != spec["estimated_tokens"]
-            or cap["attempts"][-1].get("charged_output_tokens")
-            != spec["output_reservation_tokens"]
-            or cap["attempts"][-1].get("reserved_output_tokens")
-            != spec["output_reservation_tokens"]
             or matching_control[0][1].get("call_ref") != call_ref):
         return None
     control = matching_control[0][1]
@@ -625,7 +1070,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                    model_limit: int | None = None, token_limit: int | None = None,
                    retrieval_limit: int | None = None, deadline_seconds: int | None = None,
                    accounting_only: bool = True, until_complete: bool = True,
-                   token_ceiling_increase: int | None = None) -> dict:
+                   token_ceiling_increase: int | None = None,
+                   enable_credential_failover: bool = False) -> dict:
     """Validate one closed rejection or clean controlled stop without mutating ora."""
     source_case = Path(source_case).resolve()
     private = (root / ".local/search-validation").resolve()
@@ -643,6 +1089,23 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
         raise ValueError("Stopped state must be a private directory, not a link")
     source_state_before = _state_digest(state)
     case = json.loads(paths["case.json"].read_text())
+    if case.get("actor_routes") is True:
+        paths["private_gemini_profile"] = (source_case / "runtime" /
+                                            ".local/gemini-credential-profiles.json")
+        if not paths["private_gemini_profile"].is_file():
+            raise ValueError("Stopped actor-routed case lacks its private Gemini profile")
+        frozen_gemini = json.loads(paths["private_gemini_profile"].read_text())
+        if any(item.get("enabled") is not False
+               for item in frozen_gemini.get("profiles", {}).values()):
+            raise ValueError("Stopped Groq-only case enabled Gemini")
+        previous_gemini_hash = json.loads(paths["source-manifest.json"].read_text()).get(
+            "original_gemini_profile_sha256"
+        )
+        current_gemini = root / ".local/gemini-credential-profiles.json"
+        if (not current_gemini.is_file()
+                or hashlib.sha256(current_gemini.read_bytes()).hexdigest()
+                != previous_gemini_hash):
+            raise ValueError("Gemini project map changed since actor-routed case")
     budget = json.loads(paths["budget.json"].read_text())
     observation = json.loads(paths["observation.json"].read_text())
     profile = json.loads(paths["private_profile"].read_text())
@@ -731,6 +1194,7 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             or ("agent_models" in case and "agent_model_bindings" not in case)
             or case.get("execution_mode") != execution_mode
             or case.get("allow_vision") != request_data.get("allow_vision", False)
+            or case.get("actor_routes", False) != request_data.get("actor_routes", False)
             or case.get("parent_lineage") != expected_lineage
             or (followup and (not isinstance(case.get("copied_parent_state_sha256"), str)
                               or observation.get("parent_state_unchanged") is not True))
@@ -749,22 +1213,33 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
     token_cap_stop = budget.get("stop_reason") == "token_cap"
     if token_cap_stop and token_ceiling_increase is None:
         raise ValueError("A settled token cap needs an explicit ceiling increase")
+    no_effect_stop = budget.get("stop_reason") == "pre_http_no_effect"
     clean_stop = budget.get("stop_reason") in {
         "observation_window_ended", "campaign_phase_cap", "token_cap",
+        "all_credentials_daily_exhausted", "pre_http_no_effect",
     }
     uncertain_stop = (
         budget.get("stop_reason") == "uncertain_transport"
         and not accounting_only
     )
     finite_observation_429 = (
-        budget.get("stop_reason") == "observation_window_ended"
+        budget.get("stop_reason") in {"observation_window_ended",
+                                       "all_credentials_daily_exhausted"}
         and not accounting_only
-        and any(item.get("status") == 429 for item in aggregate.get("model_attempts", []))
+        and isinstance(attempts, list) and bool(attempts)
+        and attempts[-1].get("status") == 429
     )
+    if case.get("credential_failover_enabled") is True and not enable_credential_failover:
+        raise ValueError("Resume needs the saved credential failover opt-in")
+    if (enable_credential_failover and case.get("credential_failover_enabled") is not True
+            and not finite_observation_429):
+        raise ValueError("New resume credential failover needs a captured daily 429")
     prior_phase_attempts = prior_copy.get("model_attempts", []) if phase > 1 else []
+    historical_daily_sha = {item.get("request_sha256") for item in prior_phase_attempts
+                            if type(item) is dict and item.get("status") == 429}
     historical_unknown = ([item for item in prior_phase_attempts
                            if item.get("state") == "uncertain"]
-                          if uncertain_stop and isinstance(prior_phase_attempts, list)
+                          if phase > 1 and isinstance(prior_phase_attempts, list)
                           else [])
     historical_unknown_sha = {item.get("request_sha256")
                               for item in historical_unknown}
@@ -824,7 +1299,45 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
     expected_outcome = (budget["stop_reason"] if clean_stop or uncertain_stop else
                         "provider_daily_quota_wait" if status == 429 else
                         "model_http_error")
+    prior_definitive_shas = {
+        item["request_sha256"] for item in (
+            prior_copy.get("model_attempts", []) if phase > 1
+            and isinstance(prior_copy, dict) else []
+        )
+        if (type(item) is dict and item.get("status") in {400, 413}
+            and item.get("state") == "observed"
+            and item.get("actual_tokens") is None
+            and isinstance(item.get("request_sha256"), str)
+            and isinstance(item.get("response_sha256"), str)
+            and type(item.get("estimated_input_tokens")) is int
+            and type(item.get("output_reservation")) is int
+            and item.get("planned_tokens") == (
+                item["estimated_input_tokens"] + item["output_reservation"]
+            ))
+    }
     terminal_http = (
+        no_effect_stop and isinstance(attempts, list)
+        and len(attempts) == 1 and retrieval == []
+        and (aggregate == budget if phase == 1 else
+             isinstance(prior_copy, dict)
+             and aggregate.get("model_attempts", [])[:-1]
+             == prior_copy.get("model_attempts", [])
+             and aggregate.get("planned_tokens") == prior_copy.get("planned_tokens")
+             and all(item.get("status") == 200 and item.get("state") == "observed"
+                     and type(item.get("actual_tokens")) is int
+                     for item in prior_copy.get("model_attempts", [])))
+        and last.get("state") == "pre_http_no_effect"
+        and last.get("status") is None and last.get("response_sha256") is None
+        and last.get("actual_tokens") == 0
+        and type(last.get("planned_tokens")) is int and last["planned_tokens"] > 0
+        and last.get("no_effect_receipt") == {
+            "schema": "ora.private_pre_http_no_effect.v1",
+            "request_sha256": last.get("request_sha256"),
+            "opener_entered": False,
+            "released_reservation_tokens": last["planned_tokens"],
+        }
+        and budget.get("planned_tokens") == 0
+        or not no_effect_stop and
         isinstance(aggregate.get("model_attempts"), list)
         and bool(aggregate["model_attempts"])
         and isinstance(attempts, list)
@@ -836,6 +1349,11 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
         and isinstance(aggregate.get("retrieval_attempts"), list)
         and aggregate["retrieval_attempts"] == []
         and retrieval == []
+        and (not prior_definitive_shas or (
+            aggregate["model_attempts"][:len(prior_copy["model_attempts"])]
+            == prior_copy["model_attempts"]
+            and aggregate["retrieval_attempts"] == prior_copy["retrieval_attempts"]
+        ))
         and (not token_cap_stop or (
             aggregate["model_attempts"][: -len(attempts)] == (
                 prior_copy.get("model_attempts") if phase > 1 else []
@@ -845,14 +1363,15 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
         and all(isinstance(item, dict)
             and isinstance(item.get("request_sha256"), str)
             and (isinstance(item.get("response_sha256"), str)
-                 or uncertain_stop and item.get("response_sha256") is None
+                 or (uncertain_stop or historical_unknown)
+                 and item.get("response_sha256") is None
                  and (item.get("request_sha256") in historical_unknown_sha
                       or item.get("request_sha256") == last.get("request_sha256")))
             and (
                 item.get("status") == 200 and item.get("state") == "observed"
                 and type(item.get("actual_tokens")) is int
                 and item["actual_tokens"] >= 0
-                or uncertain_stop and (
+                or (uncertain_stop or historical_unknown) and (
                     item.get("request_sha256") in historical_unknown_sha
                     or item.get("request_sha256") == last.get("request_sha256"))
                 and item.get("status") is None
@@ -865,13 +1384,27 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 and type(item.get("output_reservation")) is int
                 and item.get("planned_tokens") == (
                     item["estimated_input_tokens"] + item["output_reservation"])
-                or finite_observation_429 and item.get("status") == 429
+                or clean_stop and phase > 1
+                and item.get("request_sha256") in prior_definitive_shas
+                and item.get("status") in {400, 413}
+                and item.get("state") == "observed"
+                and item.get("actual_tokens") is None
+                or (finite_observation_429 or item.get("request_sha256")
+                    in historical_daily_sha) and item.get("status") == 429
                 and item.get("state") == "rate_limited"
                 and item.get("actual_tokens") is None
+                or item.get("status") in _RECOVERED_SERVER_ERRORS
+                and item.get("state") == "observed"
+                and item.get("actual_tokens") is None
+                and item.get("native_browser_search") is False
+                and type(item.get("estimated_input_tokens")) is int
+                and type(item.get("output_reservation")) is int
+                and item.get("planned_tokens") == (
+                    item["estimated_input_tokens"] + item["output_reservation"])
             )
             for item in (attempts if token_cap_stop else aggregate.get("model_attempts", [])))
         if clean_stop or uncertain_stop else
-        status in {400, 413, 429}
+        status in {400, 413, 429} | _RECOVERED_SERVER_ERRORS
         and last.get("state") == ("rate_limited" if status == 429 else "observed")
         and last.get("actual_tokens") is None
         and isinstance(last.get("request_sha256"), str)
@@ -894,10 +1427,13 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             or observation.get("outcome") != expected_outcome
             or observation.get("mission_status") != "active"
             or observation.get("stop_reason") != budget["stop_reason"]
-            or observation.get("model_attempts") != len(aggregate.get("model_attempts", []))
+            or observation.get("model_attempts") != _prior_accounting(aggregate)["model_http_attempts"]
             or observation.get("retrieval_attempts") != len(aggregate.get("retrieval_attempts", []))
             or observation.get("settled_or_reserved_tokens") != aggregate.get("planned_tokens")
             or ((clean_stop or uncertain_stop) and (
+                observation.get("dispatch_drain_status") != "settled"
+                or observation.get("dispatch_drain_error") is not None))
+            or (status in _RECOVERED_SERVER_ERRORS and (
                 observation.get("dispatch_drain_status") != "settled"
                 or observation.get("dispatch_drain_error") is not None))
             or observation.get("shutdown_pending") is not False
@@ -943,8 +1479,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 or type(deadline_seconds) is not int or deadline_seconds < 1):
             raise ValueError("Finite resume needs positive cumulative tokens and a deadline")
         prior_phase_tokens = aggregate["planned_tokens"] - budget["planned_tokens"]
-        prior_phase_models = (len(aggregate["model_attempts"])
-                              - len(budget["model_attempts"]))
+        prior_phase_models = (_prior_accounting(aggregate)["model_http_attempts"]
+                              - _prior_accounting(budget)["model_http_attempts"])
         prior_phase_retrieval = (len(aggregate["retrieval_attempts"])
                                  - len(budget["retrieval_attempts"]))
         phase_limits = {
@@ -1018,6 +1554,254 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             or abs(sum(item["elapsed_seconds"] for item in segments)
                    - prior_timing["elapsed_seconds"]) > 1e-6):
         raise ValueError("Stopped case controller segments are inconsistent")
+    if no_effect_stop:
+        # The current phase has one exact pre-opener denial. Earlier phases
+        # may contain captured 200 responses; all are checked by identity.
+        entry = attempts[0]
+        with tempfile.TemporaryDirectory(prefix="ora-no-effect-sqlite-") as scratch:
+            copied_state = Path(scratch) / "state"
+            copied_state.mkdir()
+            shutil.copyfile(state / "state.sqlite3", copied_state / "state.sqlite3")
+            wal = state / "state.sqlite3-wal"
+            if wal.is_file():
+                shutil.copyfile(wal, copied_state / "state.sqlite3-wal")
+            from ora.state import StateStore
+
+            saved = StateStore(copied_state, read_only=True)
+            run = saved.get("mission_run", run_id)
+            mission_id = (run or {}).get("body", {}).get("mission_id")
+            markers = [row for row in saved.records("model_dispatch_attempt")
+                       if row["body"].get("mission_id") == mission_id]
+            responses = [row for row in saved.records("model_response_receipt")
+                         if row["body"].get("mission_id") == mission_id]
+            evaluations = [row for row in saved.records("evaluation_observation")
+                           if row["body"].get("run_id") == run_id]
+            matching_markers = [row for row in markers
+                                if row["body"].get("request_sha256")
+                                == entry["request_sha256"]
+                                and row["body"].get("status")
+                                == "blocked_before_external_effect"]
+            marker = matching_markers[0]["body"] if len(matching_markers) == 1 else {}
+            intent_ref = marker.get("intent_ref")
+            intent = saved.get(**intent_ref) if isinstance(intent_ref, dict) else None
+            call_ref = marker.get("call_ref")
+            call = saved.get(**call_ref) if isinstance(call_ref, dict) else None
+            works = [row for row in saved.records("executor_work")
+                     if row["body"].get("mission_id") == mission_id
+                     and row["body"].get("superseded_intent_ref") == intent_ref]
+            work = works[0]["body"] if len(works) == 1 else {}
+            spec = work.get("spec") if isinstance(work.get("spec"), dict) else {}
+            capacity = saved.get("capacity_operation", works[0]["id"].replace(
+                "executor-work:", "executor-cap:", 1)) if works else None
+            controls = [row for row in saved.records("mission_task_control")
+                        if row["body"].get("run_id") == run_id
+                        and row["body"].get("call_ref") == call_ref]
+            pointer = intent["body"].get("blob") if intent else None
+            raw_path = state / "objects" / entry["request_sha256"]
+            prior_http = aggregate["model_attempts"][:-1]
+            prior_receipts_ok = all(
+                len([row for row in responses
+                     if row["body"].get("request_sha256") == old["request_sha256"]
+                     and row["body"].get("response_sha256") == old.get("response_sha256")
+                     and (row["body"].get("usage") or {}).get("total_tokens")
+                     == old.get("actual_tokens")]) == 1
+                and len([row for row in markers
+                         if row["body"].get("request_sha256") == old["request_sha256"]
+                         and row["body"].get("status") == "captured"]) == 1
+                for old in prior_http
+            )
+
+            def blocked_sibling_ok(row):
+                """Another actor was denied after the first guard stopped this budget."""
+                try:
+                    body = row["body"]
+                    sibling_intent_ref = body["intent_ref"]
+                    sibling_call_ref = body["call_ref"]
+                    if (set(sibling_intent_ref) != {"kind", "id", "version"}
+                            or sibling_intent_ref["kind"] != "model_request_intent"
+                            or set(sibling_call_ref) != {"kind", "id", "version"}
+                            or sibling_call_ref["kind"] != "agent_call"):
+                        return False
+                    sibling_intent = saved.get(**sibling_intent_ref)
+                    sibling_call = saved.get(**sibling_call_ref)
+                    sibling_works = [item for item in saved.records("executor_work")
+                                     if item["body"].get("mission_id") == mission_id
+                                     and item["body"].get("superseded_intent_ref")
+                                     == sibling_intent_ref]
+                    if (sibling_intent is None or sibling_call is None
+                            or len(sibling_works) != 1):
+                        return False
+                    sibling_work = sibling_works[0]["body"]
+                    sibling_spec = sibling_work.get("spec") or {}
+                    sibling_capacity = saved.get("capacity_operation", sibling_works[0]["id"].replace(
+                        "executor-work:", "executor-cap:", 1,
+                    ))
+                    sibling_controls = [item["body"] for item in saved.records(
+                        "mission_task_control",
+                    ) if item["body"].get("run_id") == run_id
+                        and item["body"].get("call_ref") == sibling_call_ref]
+                    pointer = sibling_intent["body"].get("blob") or {}
+                    sha = body.get("request_sha256")
+                    raw = state / "objects" / sha
+                    raw_bytes = raw.read_bytes() if raw.is_file() and not raw.is_symlink() else b""
+                    packet = json.loads(raw_bytes)
+                    configuration = saved.get(
+                        "agent_configuration", sibling_call["body"]["configuration_id"], 1,
+                    )
+                    attempts = (sibling_capacity or {}).get("body", {}).get("attempts")
+                    return bool(
+                        body.get("status") == "blocked_before_external_effect"
+                        and body.get("mission_id") == mission_id
+                        and sha != entry["request_sha256"]
+                        and sha not in {item["request_sha256"] for item in prior_http}
+                        and body.get("receipt_ref") is None
+                        and sibling_intent["body"].get("mission_id") == mission_id
+                        and sibling_intent["body"].get("call_ref") == sibling_call_ref
+                        and sibling_intent["body"].get("request_sha256") == sha
+                        and sibling_intent["body"].get("credential_profile")
+                        == body.get("credential_profile")
+                        and sibling_intent["body"].get("quota_domain")
+                        == body.get("quota_domain")
+                        and sibling_call["body"].get("mission_id") == mission_id
+                        and configuration is not None
+                        and sibling_intent["body"].get("configuration_ref") == {
+                            "kind": "agent_configuration",
+                            "id": sibling_call["body"]["configuration_id"], "version": 1,
+                        }
+                        and sibling_call["body"].get("configuration_sha256")
+                        == sibling_intent["body"].get("configuration_sha256")
+                        == configuration["body"].get("configuration_sha256")
+                        and sibling_call["body"].get("instance_id")
+                        == sibling_intent["body"].get("instance_id")
+                        == sibling_spec.get("actor_id")
+                        and packet.get("model") == sibling_call["body"].get("model_id")
+                        == configuration["body"].get("model_id")
+                        and packet.get("max_completion_tokens")
+                        == sibling_call["body"].get("settings", {}).get(
+                            "max_completion_tokens",
+                        )
+                        and packet.get("stream") is False
+                        and sibling_spec.get("call_id") == sibling_call_ref["id"]
+                        and sibling_spec.get("kind") == "model"
+                        and sibling_spec.get("run_id") == run_id
+                        and sibling_work.get("phase") == "superseded"
+                        and sibling_work.get("status_basis") == "local_model_admission_blocked"
+                        and sibling_work.get("receipt_ref") is None
+                        and sibling_work.get("result_ref") is None
+                        and pointer.get("sha256") == sha
+                        and type(pointer.get("size")) is int and pointer["size"] > 0
+                        and len(raw_bytes) == pointer["size"]
+                        and hashlib.sha256(raw_bytes).hexdigest() == sha
+                        and sibling_capacity is not None
+                        and sibling_capacity["body"].get("request_token_estimate", {}).get(
+                            "request_sha256",
+                        ) == sha
+                        and sibling_capacity["body"].get("request_token_estimate", {}).get(
+                            "tokens",
+                        ) == sibling_intent["body"].get(
+                            "request_token_estimate", {},
+                        ).get("tokens")
+                        and sibling_capacity["body"].get("phase") == "failed"
+                        and sibling_capacity["body"].get("diagnostic")
+                        == "confirmed_pre_dispatch_no_effect"
+                        and sibling_capacity["body"].get("reservation") is False
+                        and sibling_capacity["body"].get("external_active") is False
+                        and isinstance(attempts, list) and len(attempts) == 1
+                        and attempts[0].get("status") == "terminal_no_effect"
+                        and attempts[0].get("usage_known") is True
+                        and attempts[0].get("charged_tokens") == 0
+                        and attempts[0].get("charged_output_tokens") in {None, 0}
+                        and len(sibling_controls) == 1
+                        and sibling_controls[0].get("phase") == "ready_model"
+                        and sibling_controls[0].get("work_id") is None
+                        and sibling_controls[0].get("actor_id") == sibling_spec.get("actor_id")
+                    )
+                except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                    return False
+
+            sibling_blocks = [row for row in markers
+                              if row not in matching_markers
+                              and row["body"].get("status") == "blocked_before_external_effect"]
+            mission_intents = [row for row in saved.records("model_request_intent")
+                               if row["body"].get("mission_id") == mission_id]
+            valid = bool(
+                run is not None and run["body"].get("status") == "active"
+                and len(markers) == len(prior_http) + 1 + len(sibling_blocks)
+                and len(mission_intents) == len(markers)
+                and len(responses) == len(prior_http)
+                and prior_receipts_ok and len(matching_markers) == 1
+                and all(blocked_sibling_ok(row) for row in sibling_blocks)
+                and len(evaluations) == 1
+                and evaluations[0]["body"].get("outcome") == "pre_http_no_effect"
+                and evaluations[0]["body"].get("model_http_attempts") == len(prior_http)
+                and evaluations[0]["body"].get("ledger_sha256") == hashlib.sha256(
+                    json.dumps(aggregate, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False).encode()).hexdigest()
+                and marker.get("status") == "blocked_before_external_effect"
+                and marker.get("request_sha256") == entry["request_sha256"]
+                and marker.get("receipt_ref") is None
+                and intent is not None and call is not None
+                and intent["body"].get("request_sha256") == entry["request_sha256"]
+                and intent["body"].get("call_ref") == call_ref
+                and intent["body"].get("credential_profile") == case["credential_profile"]
+                and intent["body"].get("request_token_estimate", {}).get("tokens")
+                == entry["estimated_input_tokens"]
+                and isinstance(pointer, dict)
+                and pointer.get("sha256") == entry["request_sha256"]
+                and raw_path.is_file() and not raw_path.is_symlink()
+                and pointer.get("size") == raw_path.stat().st_size
+                and hashlib.sha256(raw_path.read_bytes()).hexdigest() == entry["request_sha256"]
+                and call["body"].get("model_id") == entry["model"]
+                and call["body"].get("settings", {}).get("max_completion_tokens")
+                == entry["output_reservation"]
+                and work.get("phase") == "superseded"
+                and work.get("status_basis") == "local_model_admission_blocked"
+                and spec.get("call_id") == call_ref.get("id")
+                and work.get("receipt_ref") is None and work.get("result_ref") is None
+                and capacity is not None
+                and capacity["body"].get("phase") == "failed"
+                and capacity["body"].get("diagnostic") == "confirmed_pre_dispatch_no_effect"
+                and capacity["body"].get("reservation") is False
+                and capacity["body"].get("external_active") is False
+                and len(capacity["body"].get("attempts", [])) == 1
+                and capacity["body"]["attempts"][0].get("status") == "terminal_no_effect"
+                and capacity["body"]["attempts"][0].get("charged_tokens") == 0
+                and len(controls) == 1
+                and controls[0]["body"].get("phase") == "ready_model"
+                and controls[0]["body"].get("work_id") is None
+                and observation.get("model_attempts") == len(prior_http)
+                and observation.get("settled_or_reserved_tokens")
+                == aggregate.get("planned_tokens")
+                and observation.get("dispatch_drain_status") == "settled"
+                and observation.get("shutdown_pending") is False
+                and observation.get("evaluation_observation_saved") is True
+                and observation.get("private_profile_disabled") is True
+                and observation.get("original_profile_unchanged") is True
+            )
+        if not valid or _state_digest(state) != source_state_before:
+            raise ValueError("Local no-effect stop lacks exact saved reconciliation")
+        return {
+            "source_case": str(source_case), "source_run_id": run_id,
+            "source_state_sha256": source_state_before,
+            "protected_sha256": {name: hashlib.sha256(path.read_bytes()).hexdigest()
+                                 for name, path in paths.items()},
+            "prior_cumulative": prior, "prior_timing": prior_timing,
+            "prior_controller_segments": segments,
+            "prior_cumulative_budget_name": aggregate_path.name,
+            "prior_cumulative_budget_sha256": hashlib.sha256(aggregate_path.read_bytes()).hexdigest(),
+            "next_phase": phase + 1, "source_outcome": "pre_http_no_effect",
+            "source_boundary": "pre_http_no_effect",
+            "last_response_ref": None,
+            "last_response_request_sha256": None,
+            "last_response_response_sha256": None,
+            "last_response_actual_tokens": None,
+            "followup": followup, "next_phase_limits": next_phase_limits,
+            "effective_token_limit": effective_token_limit,
+            "token_ceiling_revision": grant, "last_token_ceiling_revision": None,
+            "qwen_estimate_policy": qwen_estimate_policy,
+            "allow_qwen_text": case_qwen,
+            "source_parent_state_sha256": case.get("copied_parent_state_sha256"),
+        }
     try:
         # Opening a WAL database in read-only mode can still checkpoint or
         # update its -shm sidecar on close. Inspect a private byte copy so the
@@ -1038,13 +1822,21 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                     )]
                 runs = heads("mission_run")
                 responses = heads("model_response_receipt")
+                daily_exhaustions = heads("credential_daily_exhaustion")
+                inspect_transient = any(
+                    item.get("status") in _RECOVERED_SERVER_ERRORS
+                    for item in aggregate.get("model_attempts", [])
+                    if isinstance(item, dict)
+                )
                 response_created_at = dict(db.execute(
                     "SELECT r.id,r.created_at FROM records r "
                     "JOIN heads h USING(kind,id,version) "
                     "WHERE r.kind='model_response_receipt'"
-                )) if clean_stop else {}
+                )) if clean_stop or inspect_transient else {}
                 inspect_pending_repair = not clean_stop and not uncertain_stop and status == 400
-                inspect_dispatch = clean_stop or uncertain_stop or inspect_pending_repair
+                inspect_dispatch = (clean_stop or uncertain_stop or inspect_pending_repair
+                                    or inspect_transient
+                                    or case.get("credential_failover_enabled") is True)
                 dispatches = heads("model_dispatch_attempt") if inspect_dispatch else []
                 dispatch_created_at = dict(db.execute(
                     "SELECT id,created_at FROM records "
@@ -1052,6 +1844,38 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 )) if inspect_dispatch else {}
                 intents = heads("model_request_intent") if inspect_dispatch else []
                 works = heads("executor_work") if inspect_dispatch else []
+                attempts = heads("agent_attempt") if inspect_dispatch else []
+                tool_results = [(identifier, json.loads(body))
+                                for identifier, body in db.execute(
+                                    "SELECT id,body FROM records "
+                                    "WHERE kind='context_tool_result'"
+                                )] if inspect_dispatch else []
+                user_inputs = heads("mission_user_input") if inspect_dispatch else []
+                replans = [(json.loads(body), created_at)
+                           for body, created_at in db.execute(
+                               "SELECT body,created_at FROM events "
+                               "WHERE event_type='mission_prepared_model_replanned'"
+                           )] if inspect_dispatch else []
+                control_versions = {
+                    (identifier, version): json.loads(body)
+                    for identifier, version, body in db.execute(
+                        "SELECT id,version,body FROM records "
+                        "WHERE kind='mission_task_control'"
+                    )
+                } if inspect_dispatch else {}
+                server_recoveries = [
+                    (operation_id, json.loads(result), record_id, version,
+                     json.loads(body), created_at)
+                    for operation_id, result, record_id, version, body, created_at
+                    in db.execute(
+                        "SELECT o.id,o.result,r.id,r.version,r.body,r.created_at "
+                        "FROM operations o JOIN record_origins ro ON ro.operation_id=o.id "
+                        "JOIN records r ON r.kind=ro.kind AND r.id=ro.id "
+                        "AND r.version=ro.version "
+                        "WHERE o.id LIKE 'mission-provider-server-recovery:%' "
+                        "AND r.kind='mission_task_control'"
+                    )
+                ] if inspect_transient else []
                 capacities = (heads("capacity_operation")
                               if inspect_dispatch else [])
                 instances = ([(identifier, json.loads(body))
@@ -1064,6 +1888,18 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                                   "SELECT id,body FROM records WHERE kind='board_proposal' "
                                   "AND version=1"
                               )] if inspect_dispatch else [])
+                proposal_versions = ({(identifier, version): json.loads(body)
+                                      for identifier, version, body in db.execute(
+                                          "SELECT id,version,body FROM records "
+                                          "WHERE kind='board_proposal'"
+                                      )} if inspect_dispatch else {})
+                invitation_versions = ({(identifier, version): json.loads(body)
+                                        for identifier, version, body in db.execute(
+                                            "SELECT id,version,body FROM records "
+                                            "WHERE kind='board_invitation'"
+                                        )} if inspect_dispatch else {})
+                legacy_completion_repairs = (heads("mission_legacy_completion_repair")
+                                             if inspect_dispatch else [])
                 calls = heads("agent_call") if inspect_dispatch else []
                 configurations = (heads("agent_configuration")
                                   if inspect_dispatch else [])
@@ -1093,10 +1929,24 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                     (f"evaluation-observation:{run_id}",),
                 )] if inspect_dispatch and phase > 2 else []
                 controls = heads("mission_task_control")
+                failover_policy = heads("mission_credential_failover")
+                failover_records = ({(kind, identifier, version): (rowid, json.loads(body))
+                    for rowid, kind, identifier, version, body in db.execute(
+                        "SELECT rowid,kind,id,version,body FROM records "
+                        "WHERE kind IN ('mission_credential_failover',"
+                        "'mission_credential_transition',"
+                        "'credential_daily_exhaustion','mission_task_control','agent_call')"
+                    )} if case.get("credential_failover_enabled") is True else {})
+                control_heads = {identifier: (version, created_at)
+                                 for identifier, version, created_at in db.execute(
+                    "SELECT r.id,r.version,r.created_at FROM records r "
+                    "JOIN heads h USING(kind,id,version) "
+                    "WHERE r.kind='mission_task_control'"
+                )} if inspect_transient else {}
                 control_history = [(identifier, json.loads(body), created_at)
                     for identifier, body, created_at in db.execute(
                         "SELECT id,body,created_at FROM records WHERE kind='mission_task_control'"
-                    )] if inspect_dispatch and phase > 1 else []
+                    )] if inspect_dispatch and (phase > 1 or inspect_transient) else []
                 snapshots = ([(record_id, json.loads(body)) for record_id, body in db.execute(
                     "SELECT id,body FROM records WHERE kind='research_snapshot' AND version=1"
                 )] if followup else [])
@@ -1125,6 +1975,180 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
     else:
         expected_profile["evidenceText"] = request_data.get("evidence_text", "")
     selected_profile = profile["profiles"][case["credential_profile"]]
+    original_credential = {
+        "credential_profile": case["credential_profile"],
+        "quota_domain": selected_profile.get("quota_domain", "groq-selected"),
+    }
+    credential_by_call = {}
+    if case.get("credential_failover_enabled") is True:
+        policy_id = f"credential-failover:{run_id}"
+        policies = [(identifier, body) for identifier, body in failover_policy
+                    if identifier == policy_id]
+        if len(policies) != 1:
+            raise ValueError("Saved credential failover policy is unavailable")
+        policy = policies[0][1]
+        observation_policy_ref = observation.get("credential_failover_policy_ref")
+        if (policy.get("schema") != "ora.mission_credential_failover.v1"
+                or policy.get("run_id") != run_id
+                or policy.get("mission_id") != child.get("mission_id")
+                or policy.get("original_credential") != original_credential
+                or type(policy.get("routes")) is not dict
+                or type(policy.get("transition_refs")) is not list
+                or type(observation_policy_ref) is not dict
+                or observation_policy_ref.get("kind") != "mission_credential_failover"
+                or observation_policy_ref.get("id") != policy_id
+                or failover_records.get(("mission_credential_failover", policy_id,
+                                         observation_policy_ref.get("version"))) is None):
+            raise ValueError("Saved credential failover policy changed identity")
+        route = {}
+        transitions = []
+        last_rowid = 0
+        for pointer in policy["transition_refs"]:
+            if (type(pointer) is not dict or set(pointer) != {"kind", "id", "version"}
+                    or pointer["kind"] != "mission_credential_transition"
+                    or type(pointer["version"]) is not int):
+                raise ValueError("Saved credential transition reference is invalid")
+            found = failover_records.get((pointer["kind"], pointer["id"], pointer["version"]))
+            if found is None:
+                raise ValueError("Saved credential transition is missing")
+            rowid, transition = found
+            model_id = transition.get("model_id")
+            old = route.get(model_id, original_credential)
+            new = transition.get("to_credential")
+            exhaustion_ref = transition.get("daily_exhaustion_ref")
+            control_ref = transition.get("control_ref")
+            exhaustion = (failover_records.get((exhaustion_ref.get("kind"),
+                                                  exhaustion_ref.get("id"),
+                                                  exhaustion_ref.get("version")))
+                          if type(exhaustion_ref) is dict else None)
+            control = (failover_records.get((control_ref.get("kind"),
+                                               control_ref.get("id"),
+                                               control_ref.get("version")))
+                       if type(control_ref) is dict else None)
+            receipt_ref = exhaustion[1].get("receipt_ref") if exhaustion else None
+            receipt = next((body for identifier, body in responses
+                            if type(receipt_ref) is dict
+                            and receipt_ref == {"kind": "model_response_receipt",
+                                                "id": identifier, "version": 1}), None)
+            receipt_attempt = next((item for item in aggregate.get("model_attempts", [])
+                                    if type(item) is dict and receipt is not None
+                                    and item.get("request_sha256")
+                                    == receipt.get("request_sha256")), None)
+            receipt_call_ref = receipt.get("call_ref") if receipt else None
+            receipt_call = (failover_records.get(("agent_call", receipt_call_ref.get("id"),
+                                                  receipt_call_ref.get("version")))
+                            if type(receipt_call_ref) is dict else None)
+            receipt_intent_ref = receipt.get("intent_ref") if receipt else None
+            receipt_intent = next((body for identifier, body in intents
+                                   if type(receipt_intent_ref) is dict
+                                   and receipt_intent_ref == {"kind": "model_request_intent",
+                                                              "id": identifier, "version": 1}), None)
+            source_estimate = (receipt_intent.get("request_token_estimate", {}).get("tokens")
+                               if type(receipt_intent) is dict else None)
+            source_output = (receipt_call[1].get("settings", {}).get("max_completion_tokens")
+                             if receipt_call else None)
+            if (receipt_attempt is None and type(source_estimate) is int
+                    and type(source_output) is int):
+                # A global domain/model limit may have been established by a
+                # different run in this copied state. It is not charged to
+                # this run's HTTP ledger, but its exact receipt is still proof.
+                receipt_attempt = {
+                    "status": 429, "state": "rate_limited", "actual_tokens": None,
+                    "usage_status": "unreported_reservation_retained",
+                    "estimated_input_tokens": source_estimate,
+                    "output_reservation": source_output,
+                    "planned_tokens": source_estimate + source_output,
+                }
+            target_profile = new.get("credential_profile") if type(new) is dict else None
+            target_policy = profile.get("profiles", {}).get(target_profile)
+            next_control = (failover_records.get(("mission_task_control",
+                control_ref.get("id"), control_ref.get("version") + 1))
+                if type(control_ref) is dict and type(control_ref.get("version")) is int
+                else None)
+            if (transition.get("schema") != "ora.mission_credential_transition.v1"
+                    or transition.get("run_id") != run_id
+                    or transition.get("mission_id") != child.get("mission_id")
+                    or type(model_id) is not str
+                    or transition.get("from_credential") != old
+                    or target_profile not in {"primary", "backup"}
+                    or target_profile == old["credential_profile"]
+                    or type(target_policy) is not dict
+                    or new.get("quota_domain") != target_policy.get(
+                        "quota_domain", "groq-selected")
+                    or new["quota_domain"] == old["quota_domain"]
+                    or (target_profile == "backup" or new["quota_domain"] != "groq-selected")
+                    and target_policy.get("quota_domain_verified") is not True
+                    or not last_rowid < rowid
+                    or type(exhaustion_ref) is not dict
+                    or exhaustion_ref.get("kind") != "credential_daily_exhaustion"
+                    or exhaustion is None or exhaustion[0] >= rowid
+                    or exhaustion[1].get("model_id") != model_id
+                    or exhaustion[1].get("credential_profile")
+                    != old["credential_profile"]
+                    or exhaustion[1].get("quota_domain") != old["quota_domain"]
+                    or receipt is None or receipt_attempt is None
+                    or receipt_call is None or receipt_intent is None
+                    or receipt_call[1].get("model_id") != model_id
+                    or receipt_call[1].get("settings", {}).get("credential_profile")
+                    != old["credential_profile"]
+                    or receipt_call[1].get("settings", {}).get("quota_domain")
+                    != old["quota_domain"]
+                    or receipt_intent.get("call_ref") != receipt_call_ref
+                    or receipt_intent.get("request_sha256")
+                    != receipt.get("request_sha256")
+                    or receipt_intent.get("credential_profile")
+                    != old["credential_profile"]
+                    or receipt_intent.get("quota_domain") != old["quota_domain"]
+                    or not _captured_daily_429(state, receipt_attempt, receipt)
+                    or receipt.get("credential_profile") != old["credential_profile"]
+                    or receipt.get("quota_domain") != old["quota_domain"]
+                    or type(control_ref) is not dict
+                    or control_ref.get("kind") != "mission_task_control"
+                    or control is None or control[0] >= rowid
+                    or control[1].get("run_id") != run_id
+                    or next_control is None or next_control[0] <= rowid
+                    or next_control[1].get("feedback", {}).get("transition_ref") != pointer):
+                raise ValueError("Saved credential transition lacks exact daily-limit proof")
+            route[model_id] = new
+            transitions.append((rowid, model_id, new))
+            last_rowid = rowid
+        if route != policy["routes"]:
+            raise ValueError("Saved credential routes differ from their transitions")
+        configs_by_id = dict(configurations)
+        for (kind, call_id, version), (rowid, call) in failover_records.items():
+            if kind != "agent_call" or version != 1 or call.get("mission_id") != child.get("mission_id"):
+                continue
+            expected = original_credential
+            for transition_rowid, model_id, target in transitions:
+                if transition_rowid < rowid and model_id == call.get("model_id"):
+                    expected = target
+            config = configs_by_id.get(call.get("configuration_id"))
+            if (type(config) is not dict
+                    or any(call.get("settings", {}).get(key) != value
+                           or config.get("settings", {}).get(key) != value
+                           for key, value in expected.items())):
+                raise ValueError("Saved call differs from its credential transition")
+            credential_by_call[call_id] = expected
+        for records in (intents, dispatches, responses):
+            for _, body in records:
+                if body.get("mission_id") != child.get("mission_id"):
+                    continue
+                call_ref = body.get("call_ref")
+                expected = (credential_by_call.get(call_ref.get("id"))
+                            if type(call_ref) is dict else None)
+                if (expected is None or any(body.get(key) != value
+                                            for key, value in expected.items())):
+                    raise ValueError("Saved model attempt differs from call credential")
+
+    def credential_for_request(request_sha256):
+        if not credential_by_call:
+            return original_credential
+        for _, intent in intents:
+            if (intent.get("request_sha256") == request_sha256
+                    and type(intent.get("call_ref")) is dict):
+                return credential_by_call.get(intent["call_ref"]["id"], original_credential)
+        return original_credential
+
     expected_settings = {
         "max_completion_tokens": 8192,
         "stream": False,
@@ -1161,10 +2185,28 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 and body.get("status") == "failed"
                 and body.get("request_sha256") == last.get("request_sha256")
                 and body.get("response_sha256") == last.get("response_sha256")
-                and body.get("credential_profile") == case["credential_profile"]]
+                and body.get("credential_profile") == credential_for_request(
+                    body.get("request_sha256"))["credential_profile"]]
     rejection_id, rejection = matching[0] if len(matching) == 1 else (None, {})
     rejection_ref = {"kind": "model_response_receipt", "id": rejection_id,
                      "version": 1}
+    transient_ok = {
+        item["request_sha256"]: _captured_server_failure_ok(
+            state, item, run_id=run_id, mission_id=child.get("mission_id"),
+            credential_profile=credential_for_request(item["request_sha256"])[
+                "credential_profile"], responses=responses,
+            dispatches=dispatches, intents=intents, calls=calls,
+            configurations=configurations, works=works, capacities=capacities,
+            attempts=attempts, controls=controls, server_recoveries=server_recoveries,
+            control_heads=control_heads,
+            response_created_at=response_created_at, tool_results=tool_results,
+            terminal=not clean_stop and not uncertain_stop
+            and item.get("request_sha256") == last.get("request_sha256"),
+        )
+        for item in aggregate.get("model_attempts", [])
+        if isinstance(item, dict) and item.get("status") in _RECOVERED_SERVER_ERRORS
+        and isinstance(item.get("request_sha256"), str)
+    }
     pending_type_repair = None
     recovered_type_repair = None
     recovered_uncertain_stop = False
@@ -1243,7 +2285,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 and len(captured_dispatches)
                 == len(prior_attempts) - 1 - len(historical_unknown)
                 and marker.get("request_sha256") == last.get("request_sha256")
-                and marker.get("credential_profile") == case["credential_profile"]
+                and marker.get("credential_profile") == credential_for_request(
+                    last.get("request_sha256"))["credential_profile"]
                 and marker.get("receipt_ref") is None
                 and intent_ref == {"kind": "model_request_intent",
                                    "id": f"model-intent:{call_ref['id']}:1", "version": 1}
@@ -1251,7 +2294,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 and intent.get("mission_id") == child.get("mission_id")
                 and intent.get("call_ref") == call_ref
                 and intent.get("request_sha256") == last.get("request_sha256")
-                and intent.get("credential_profile") == case["credential_profile"]
+                and intent.get("credential_profile") == credential_for_request(
+                    last.get("request_sha256"))["credential_profile"]
                 and intent.get("request_token_estimate", {}).get("tokens")
                 == last.get("estimated_input_tokens")
                 and pointer["sha256"] == last.get("request_sha256")
@@ -1372,7 +2416,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             and cap_intent.get("mission_id") == child.get("mission_id")
             and cap_intent.get("call_ref") == cap_block.get("call_ref")
             and cap_intent.get("request_sha256") == cap_block.get("request_sha256")
-            and cap_intent.get("credential_profile") == case["credential_profile"]
+            and cap_intent.get("credential_profile") == credential_for_request(
+                cap_block.get("request_sha256"))["credential_profile"]
             and isinstance(cap_work[0].get("spec"), dict)
             and isinstance(cap_work[0]["spec"].get("proposal_ref"), dict)
             and isinstance(cap_call, dict)
@@ -1404,7 +2449,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             and (token_cap_identity_ok if token_cap_stop else
                  cap_block.get("request_sha256")
                  == guard["blocked_candidate"]["request_sha256"])
-            and cap_block.get("credential_profile") == case["credential_profile"]
+            and cap_block.get("credential_profile") == credential_for_request(
+                cap_block.get("request_sha256"))["credential_profile"]
             and cap_block.get("receipt_ref") is None
             and isinstance(cap_block.get("intent_ref"), dict)
             and isinstance(cap_block.get("call_ref"), dict)
@@ -1417,7 +2463,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             and cap_intent.get("mission_id") == child.get("mission_id")
             and cap_intent.get("request_sha256") == cap_block["request_sha256"]
             and cap_intent.get("call_ref") == cap_block["call_ref"]
-            and cap_intent.get("credential_profile") == case["credential_profile"]
+            and cap_intent.get("credential_profile") == credential_for_request(
+                cap_block.get("request_sha256"))["credential_profile"]
             and isinstance(cap_intent.get("request_token_estimate"), dict)
             and (token_cap_stop or cap_intent.get("request_token_estimate", {}).get("tokens")
                  == guard["blocked_candidate"]["estimated_input_tokens"])
@@ -1431,16 +2478,23 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
              if item.get("status") != 200}
             if (token_cap_stop or uncertain_stop) and phase > 1 else set()
         )
-        prior_failed_call_ids = {
-            response_by_sha[sha][1]["call_ref"]["id"]
-            for sha in prior_failed_shas if sha in response_by_sha
-            and isinstance(response_by_sha[sha][1].get("call_ref"), dict)
-        }
         daily_429_call_ids = {
             response_by_sha[item["request_sha256"]][1]["call_ref"]["id"]
-            for item in prior_attempts if finite_observation_429
-            and item.get("status") == 429
+            for item in prior_attempts if item.get("status") == 429
             and item.get("request_sha256") in response_by_sha
+            and isinstance(response_by_sha[item["request_sha256"]][1].get("call_ref"), dict)
+        }
+        transient_call_ids = {
+            response_by_sha[sha][1]["call_ref"]["id"]
+            for sha, valid in transient_ok.items() if valid
+            and sha in response_by_sha
+            and isinstance(response_by_sha[sha][1].get("call_ref"), dict)
+        }
+        partial_call_ids = {
+            response_by_sha[item["request_sha256"]][1]["call_ref"]["id"]
+            for item in prior_attempts if item.get("status") == 200
+            and item.get("request_sha256") in response_by_sha
+            and response_by_sha[item["request_sha256"]][1].get("status") == "partial"
             and isinstance(response_by_sha[item["request_sha256"]][1].get("call_ref"), dict)
         }
         capacity_by_id = dict(capacities)
@@ -1451,8 +2505,7 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             cap = capacity_by_id.get(cap_id)
             attempts_saved = cap.get("attempts") if isinstance(cap, dict) else None
             return bool(
-                finite_observation_429
-                and work_id.startswith("executor-work:")
+                work_id.startswith("executor-work:")
                 and work.get("phase") == "pending"
                 and work.get("receipt_ref") is None
                 and work.get("result_ref") is None
@@ -1465,6 +2518,67 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 and attempts_saved[-1].get("status") == "rate_limited"
             )
 
+        def historical_definitive_rejection_work(work_id, work, expected_sha=None):
+            """Recognize an inert old work row after a captured HTTP 400/413."""
+            if (phase <= 1
+                    or not work_id.startswith("executor-work:")
+                    or work.get("phase") != "pending"
+                    or work.get("receipt_ref") is not None
+                    or work.get("result_ref") is not None
+                    or not isinstance(work.get("spec"), dict)
+                    or work["spec"].get("kind") != "model"
+                    or any(control.get("work_id") == work_id
+                           for _, control in controls)):
+                return False
+            call_id = work["spec"].get("call_id")
+            matched = [
+                (item, response_by_sha.get(item.get("request_sha256")),
+                 dispatch_by_sha.get(item.get("request_sha256")))
+                for item in prior_copy["model_attempts"]
+                if item.get("status") in {400, 413}
+                and item.get("state") == "observed"
+                and item.get("actual_tokens") is None
+                and item.get("request_sha256") in prior_definitive_shas
+                and (expected_sha is None or item.get("request_sha256") == expected_sha)
+            ]
+            matched = [
+                (item, response, dispatch) for item, response, dispatch in matched
+                if response is not None and dispatch is not None
+                and (response[1].get("call_ref") or {}).get("id") == call_id
+            ]
+            if len(matched) != 1:
+                return False
+            item, (response_id, receipt), dispatch = matched[0]
+            cap = capacity_by_id.get(work_id.replace(
+                "executor-work:", "executor-cap:", 1,
+            ))
+            cap_attempts = cap.get("attempts") if isinstance(cap, dict) else None
+            return bool(
+                receipt.get("status") == "failed"
+                and receipt.get("http_status") == item["status"]
+                and receipt.get("usage") in ({}, None)
+                and dispatch.get("status") == "captured"
+                and dispatch.get("call_ref") == receipt.get("call_ref")
+                and dispatch.get("receipt_ref") == {
+                    "kind": "model_response_receipt", "id": response_id, "version": 1,
+                }
+                and isinstance(cap, dict)
+                and cap.get("call_id") == call_id
+                and cap.get("attempt_id") == work["spec"].get("attempt_id")
+                and (cap.get("request_token_estimate") or {}).get("request_sha256")
+                == item.get("request_sha256")
+                and cap.get("phase") == "failed"
+                and cap.get("reservation") is False
+                and cap.get("local_active") is False
+                and cap.get("external_active") is False
+                and cap.get("output_ref") is None
+                and isinstance(cap_attempts, list) and len(cap_attempts) == 1
+                and cap_attempts[0].get("status") == "failed"
+                and cap_attempts[0].get("usage_known") is False
+            )
+
+        partial_validator = None
+
         pending_work_ok = all(
             work.get("phase") == "completed" or (
                 work.get("phase") == "pending"
@@ -1474,8 +2588,9 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 and isinstance(work["spec"].get("call_id"), str)
                 and bool(work["spec"]["call_id"])
                 and (work["spec"].get("call_id") not in captured_calls
-                     or token_cap_stop
-                     and work["spec"].get("call_id") in prior_failed_call_ids))
+                     or historical_definitive_rejection_work(work_id, work)
+                     or work["spec"].get("call_id") in transient_call_ids
+                     or work["spec"].get("call_id") in partial_call_ids))
             or captured_rate_wait(work_id, work)
             or ((cap_stop or token_cap_stop) and cap_block is not None
                 and work.get("phase") == "superseded"
@@ -1498,7 +2613,7 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 and work["spec"].get("call_id") not in captured_calls
                 and intent_by_id.get(work["superseded_intent_ref"].get("id"), {}).get(
                     "call_ref", {}).get("id") == work["spec"].get("call_id"))
-            or (uncertain_stop and phase > 1
+            or (historical_unknown and phase > 1
                 and work.get("phase") in {"model_response_lost", "superseded"}
                 and work.get("receipt_ref") is None
                 and work.get("result_ref") is None)
@@ -1517,7 +2632,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             response_id, receipt = matched
             common = (
                 receipt.get("response_sha256") == item.get("response_sha256")
-                and receipt.get("credential_profile") == case["credential_profile"]
+                and receipt.get("credential_profile") == credential_for_request(
+                    item.get("request_sha256"))["credential_profile"]
                 and dispatch.get("status") == "captured"
                 and dispatch.get("receipt_ref") == {
                     "kind": "model_response_receipt", "id": response_id, "version": 1}
@@ -1527,12 +2643,24 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             if not common:
                 return False
             if item.get("status") == 200:
+                if receipt.get("status") == "partial":
+                    return partial_validator(item) if partial_validator else False
                 return (receipt.get("status") in {"complete", "tool_requested"}
                         and receipt.get("http_status") in {None, 200}
                         and isinstance(receipt.get("usage"), dict)
                         and receipt["usage"].get("total_tokens") == item.get("actual_tokens"))
-            if finite_observation_429:
+            if (finite_observation_429 or item.get("request_sha256")
+                    in historical_daily_sha) and item.get("status") == 429:
                 return _captured_daily_429(state, item, receipt)
+            if item.get("status") in _RECOVERED_SERVER_ERRORS:
+                return transient_ok.get(item.get("request_sha256"), False)
+            if item.get("request_sha256") in prior_definitive_shas:
+                return (item.get("status") in {400, 413}
+                        and item.get("state") == "observed"
+                        and item.get("actual_tokens") is None
+                        and receipt.get("status") == "failed"
+                        and receipt.get("http_status") == item["status"]
+                        and receipt.get("usage") in ({}, None))
             return (token_cap_stop and item.get("request_sha256") in prior_failed_shas
                     and item.get("status") in {400, 413, 429}
                     and item.get("actual_tokens") is None
@@ -1572,6 +2700,36 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                  and type(receipt_time) in {int, float}
                  and type(last_receipt.get("retry_after_seconds")) in {int, float}
                  else None)
+            last_daily = [body for _, body in daily_exhaustions
+                          if body.get("receipt_ref") == last_response_ref]
+            if last_daily:
+                daily = last_daily[0]
+                call = dict(calls).get(last_call, {})
+                if (len(last_daily) != 1
+                        or daily.get("schema") != "ora.credential_daily_exhaustion.v1"
+                        or daily.get("credential_profile")
+                        != last_receipt.get("credential_profile")
+                        or daily.get("quota_domain") != last_receipt.get("quota_domain")
+                        or daily.get("model_id") != call.get("model_id")
+                        or type(daily.get("eligible_after")) not in {int, float}
+                        or type(receipt_time) not in {int, float}
+                        or daily["eligible_after"] < receipt_time + 86400
+                        or not _captured_daily_429(state, last, last_receipt)):
+                    raise ValueError("Saved daily credential hold lacks its exact receipt")
+                expected_retry = daily["eligible_after"]
+                if budget.get("stop_reason") == "all_credentials_daily_exhausted":
+                    both_lanes = [body for _, body in daily_exhaustions
+                                  if body.get("model_id") == call.get("model_id")
+                                  and body.get("credential_profile") in {
+                                      "primary", "backup",
+                                  } and type(body.get("eligible_after")) in {int, float}
+                                  and body["eligible_after"] > last.get("ended_at", 0)]
+                    if len(both_lanes) != 2 or {body["credential_profile"]
+                                                for body in both_lanes} != {
+                                                    "primary", "backup",
+                                                }:
+                        raise ValueError("Both daily credential lanes lack saved proof")
+                    expected_retry = min(body["eligible_after"] for body in both_lanes)
             last_rate_wait_ok = bool(
                 len(matching_controls) == 1 and len(matching_works) == 1
                 and captured_rate_wait(*matching_works[0])
@@ -1584,10 +2742,20 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 and type(expected_retry) in {int, float}
                 and math.isfinite(expected_retry)
                 and abs(matching_controls[0]["retry_at"] - expected_retry) < 1
+                and (not last_daily or matching_controls[0].get("waiting_reason")
+                     == "Selected credential reached a confirmed daily model limit"
+                     or budget.get("stop_reason") == "all_credentials_daily_exhausted"
+                     and matching_controls[0].get("waiting_reason")
+                     == "Both credential lanes reached a confirmed daily model limit"
+                     and case.get("credential_failover_enabled") is True
+                     and len({body.get("credential_profile") for _, body in daily_exhaustions
+                              if body.get("model_id") == call.get("model_id")
+                              and type(body.get("eligible_after")) in {int, float}
+                              and body["eligible_after"] > last.get("ended_at", 0)}) == 2)
             )
-        captured_attempts = ([item for item in prior_attempts[:-1]
-                              if item.get("state") != "uncertain"]
-                             if uncertain_stop else prior_attempts)
+        captured_attempts = [item for item in (prior_attempts[:-1] if uncertain_stop
+                                               else prior_attempts)
+                             if item.get("state") != "uncertain"]
         expected_captured_sha = {item["request_sha256"] for item in captured_attempts}
         observation_receipts_ok = (
             len(expected_sha) == len(prior_attempts)
@@ -1610,10 +2778,17 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
         # local denial before a different, captured observation stop.
         historical_unknown = ([item for item in prior_copy["model_attempts"]
                                if item.get("state") == "uncertain"]
-                              if (token_cap_stop or uncertain_stop) and phase > 1 else [])
-        if (historical_unknown or uncertain_stop
+                              if phase > 1 else [])
+        if (historical_unknown or uncertain_stop or partial_call_ids
                 or token_cap_stop and len(blocked_dispatches) > 1
                 or budget.get("stop_reason") == "observation_window_ended"
+                and any(work.get("mission_id") == child.get("mission_id")
+                        and work.get("phase") == "superseded"
+                        and work.get("status_basis") == "new_peer_input_before_dispatch"
+                        for _, work in works)
+                or budget.get("stop_reason") in {
+                    "observation_window_ended", "all_credentials_daily_exhausted",
+                }
                 and phase > 1 and blocked_dispatches):
             recovery_by_sha = {body.get("request_sha256"): (ident, body)
                                for ident, body in recoveries
@@ -1625,6 +2800,90 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             instance_by_id = dict(instances)
             proposal_by_id = dict(proposals)
 
+            def accepted_invited_actor(intent, proposal_ref):
+                """Bind a non-owner to exact accepted work, never to an alias alone."""
+                if not isinstance(intent, dict) or not isinstance(proposal_ref, dict):
+                    return False
+                actor = intent.get("instance_id")
+                task = intent.get("task_id")
+                call_ref = intent.get("call_ref")
+                proposal = proposal_by_id.get(task)
+                if (not isinstance(actor, str) or not isinstance(task, str)
+                        or not isinstance(call_ref, dict)
+                        or not isinstance(proposal, dict)):
+                    return False
+                recipient_ref = {"kind": "agent_instance", "id": actor, "version": 1}
+                for saved_control in control_versions.values():
+                    if (saved_control.get("mission_id") != child.get("mission_id")
+                            or saved_control.get("run_id") != run_id
+                            or saved_control.get("actor_id") != actor
+                            or saved_control.get("task_id") != task
+                            or saved_control.get("call_ref") != call_ref
+                            or saved_control.get("proposal_ref") != proposal_ref
+                            or saved_control.get("control_type") != "research_work"):
+                        continue
+                    invitation_ref = saved_control.get("invitation_ref")
+                    if (not isinstance(invitation_ref, dict)
+                            or invitation_ref.get("kind") != "board_invitation"
+                            or not isinstance(invitation_ref.get("id"), str)
+                            or type(invitation_ref.get("version")) is not int):
+                        continue
+                    invitation = invitation_versions.get(
+                        (invitation_ref.get("id"), invitation_ref.get("version"))
+                    )
+                    if not isinstance(invitation, dict):
+                        continue
+                    sender_ref = invitation.get("sender_ref")
+                    prerequisites = invitation.get("prerequisite_refs")
+                    if (not isinstance(sender_ref, dict)
+                            or sender_ref.get("kind") != "agent_instance"
+                            or not isinstance(sender_ref.get("id"), str)
+                            or sender_ref.get("version") != 1
+                            or not isinstance(prerequisites, list)
+                            or len(prerequisites) != 1
+                            or not isinstance(prerequisites[0], dict)
+                            or prerequisites[0].get("kind") != "mission_task_control"
+                            or not isinstance(prerequisites[0].get("id"), str)
+                            or type(prerequisites[0].get("version")) is not int):
+                        continue
+                    sender = instance_by_id.get(sender_ref.get("id"))
+                    source_ref = prerequisites[0]
+                    source_control = control_versions.get(
+                        (source_ref.get("id"), source_ref.get("version"))
+                    )
+                    source_proposal_ref = (
+                        source_control.get("proposal_ref")
+                        if isinstance(source_control, dict) else None
+                    )
+                    source_proposal = (
+                        proposal_versions.get((source_proposal_ref.get("id"),
+                                               source_proposal_ref.get("version")))
+                        if isinstance(source_proposal_ref, dict)
+                        and isinstance(source_proposal_ref.get("id"), str)
+                        and type(source_proposal_ref.get("version")) is int else None
+                    )
+                    if (invitation.get("status") == "accepted"
+                            and invitation.get("mission_id") == child.get("mission_id")
+                            and invitation.get("proposal_ref") == proposal_ref
+                            and invitation.get("recipient_ref") == recipient_ref
+                            and isinstance(sender, dict)
+                            and sender.get("mission_id") == child.get("mission_id")
+                            and sender.get("run_id") == run_id
+                            and isinstance(source_control, dict)
+                            and source_control.get("mission_id") == child.get("mission_id")
+                            and source_control.get("run_id") == run_id
+                            and source_control.get("actor_id") == sender_ref["id"]
+                            and isinstance(source_proposal_ref, dict)
+                            and source_control.get("task_id")
+                            == source_proposal_ref.get("id")
+                            and source_control.get("phase") != "cancelled"
+                            and (source_control.get("phase") != "done"
+                                 or source_control.get("scope_status") == "continued")
+                            and isinstance(source_proposal, dict)
+                            and source_proposal.get("mission_id") == child.get("mission_id")):
+                        return True
+                return False
+
             def candidate_actor_ok(intent, call, config, work):
                 if not all(isinstance(item, dict) for item in (
                     intent, call, config, work,
@@ -1635,6 +2894,12 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 task = intent.get("task_id")
                 instance = instance_by_id.get(actor)
                 proposal = proposal_by_id.get(task)
+                proposal_ref = spec.get("proposal_ref") if isinstance(spec, dict) else None
+                proposal_version = (proposal_ref.get("version")
+                                    if isinstance(proposal_ref, dict) else None)
+                proposal_at_version = (proposal_versions.get((task, proposal_version))
+                                       if type(proposal_version) is int
+                                       and proposal_version > 0 else None)
                 return bool(
                     isinstance(actor, str) and actor
                     and isinstance(task, str) and task
@@ -1644,16 +2909,20 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                     and instance.get("mission_id") == child.get("mission_id")
                     and isinstance(proposal, dict)
                     and proposal.get("mission_id") == child.get("mission_id")
-                    and proposal.get("actor_ref") == {
+                    and (proposal.get("actor_ref") == {
                         "kind": "agent_instance", "id": actor, "version": 1,
-                    }
+                    } or accepted_invited_actor(intent, proposal_ref))
+                    and isinstance(proposal_at_version, dict)
+                    and proposal_at_version.get("mission_id") == child.get("mission_id")
+                    and proposal_at_version.get("actor_ref") == proposal.get("actor_ref")
                     and call.get("instance_id") == actor
                     and call.get("task_id") == task
                     and config.get("instance_id") == actor
                     and config.get("mission_id") == child.get("mission_id")
                     and spec.get("actor_id") == actor
                     and spec.get("proposal_ref") == {
-                        "kind": "board_proposal", "id": task, "version": 1,
+                        "kind": "board_proposal", "id": task,
+                        "version": proposal_version,
                     }
                 )
 
@@ -1705,6 +2974,198 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                     and packet.get("stream") is False
                 )
 
+            def captured_empty_partial_ok(item):
+                """A known-usage HTTP 200 with no content or executed tool is not an answer."""
+                sha = item.get("request_sha256")
+                pair = response_by_sha.get(sha)
+                marker = dispatch_by_sha.get(sha)
+                if pair is None or not isinstance(marker, dict):
+                    return False
+                receipt_id, receipt = pair
+                receipt_ref = {"kind": "model_response_receipt",
+                               "id": receipt_id, "version": 1}
+                intent_ref = receipt.get("intent_ref")
+                call_ref = receipt.get("call_ref")
+                call_id = call_ref.get("id") if isinstance(call_ref, dict) else None
+                intent = (intent_by_id.get(intent_ref.get("id"))
+                          if isinstance(intent_ref, dict) else None)
+                call = (call_by_id.get(call_ref.get("id"))
+                        if isinstance(call_ref, dict) else None)
+                config = (config_by_id.get(call.get("configuration_id"))
+                          if isinstance(call, dict) else None)
+                matches = [(work_id, work) for work_id, work in works
+                           if isinstance(work.get("spec"), dict)
+                           and work["spec"].get("call_id") == call_id]
+                work_id, work = matches[0] if len(matches) == 1 else (None, None)
+                cap = (cap_by_id.get(work_id.replace("executor-work:", "executor-cap:", 1))
+                       if isinstance(work_id, str) and work_id.startswith("executor-work:")
+                       else None)
+                attempt = (dict(attempts).get(receipt.get("attempt_id"))
+                           if isinstance(receipt.get("attempt_id"), str) else None)
+                usage = receipt.get("usage") if isinstance(receipt.get("usage"), dict) else {}
+                cap_attempts = cap.get("attempts") if isinstance(cap, dict) else None
+                pointer = receipt.get("blob")
+                if (not all(isinstance(value, dict) for value in (
+                        intent, call, config, work, cap, attempt))
+                        or item.get("status") != 200 or item.get("state") != "observed"
+                        or type(item.get("actual_tokens")) is not int
+                        or receipt.get("status") != "partial"
+                        or receipt.get("finish_reason") != "stop"
+                        or receipt.get("error_kind") is not None
+                        or receipt.get("http_status") not in {None, 200}
+                        or usage.get("total_tokens")
+                        != item["actual_tokens"]
+                        or receipt.get("response_sha256") != item.get("response_sha256")
+                        or receipt.get("request_sha256") != sha
+                        or receipt.get("mission_id") != child.get("mission_id")
+                        or receipt.get("credential_profile") != credential_for_request(
+                            sha)["credential_profile"]
+                        or receipt.get("call_ref") != intent.get("call_ref")
+                        or receipt.get("configuration_ref") != intent.get("configuration_ref")
+                        or receipt.get("attempt_id") != intent.get("attempt_id")
+                        or marker.get("status") != "captured"
+                        or marker.get("receipt_ref") != receipt_ref
+                        or marker.get("intent_ref") != intent_ref
+                        or marker.get("call_ref") != call_ref
+                        or not candidate_actor_ok(intent, call, config, work)
+                        or not checked_block_packet(intent, call, config, work)
+                        or work.get("phase") != "pending"
+                        or work.get("receipt_ref") is not None
+                        or work.get("result_ref") is not None
+                        or cap.get("kind") != "model" or cap.get("phase") != "failed"
+                        or cap.get("reservation") is not False
+                        or cap.get("external_active") is not False
+                        or cap.get("output_ref") is not None
+                        or not isinstance(cap_attempts, list) or len(cap_attempts) != 1
+                        or not isinstance(cap_attempts[0], dict)
+                        or cap_attempts[0].get("status") != "failed"
+                        or cap_attempts[0].get("usage_known") is not False
+                        or cap_attempts[0].get("charged_tokens")
+                        != cap_attempts[0].get("reserved_tokens")
+                        or attempt.get("status") != "failed"
+                        or attempt.get("report_ref") is not None
+                        or any(result.get("response_ref") == receipt_ref
+                               for _, result in tool_results)
+                        or not isinstance(pointer, dict)
+                        or set(pointer) != {"sha256", "size"}
+                        or type(pointer.get("size")) is not int or pointer["size"] < 1
+                        or not isinstance(pointer.get("sha256"), str)
+                        or re.fullmatch(r"[a-f0-9]{64}", pointer["sha256"]) is None):
+                    return False
+                path = state / "objects" / pointer["sha256"]
+                if not path.is_file() or path.is_symlink():
+                    return False
+                raw = path.read_bytes()
+                if len(raw) != pointer["size"] or hashlib.sha256(raw).hexdigest() != pointer["sha256"]:
+                    return False
+                try:
+                    payload = json.loads(raw)
+                    receipt_at = datetime.fromisoformat(
+                        response_created_at[receipt_id].replace("Z", "+00:00")
+                    ).timestamp()
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    return False
+                if (not isinstance(payload, dict)
+                        or set(payload) != {"content", "tool_calls"}
+                        or payload.get("content") is not None
+                        and payload.get("content") != ""
+                        or payload.get("tool_calls") != []
+                        or not math.isfinite(receipt_at)):
+                    return False
+                recoveries = []
+                for _, old, created_at in control_history:
+                    feedback = old.get("feedback")
+                    if (old.get("mission_id") != child.get("mission_id")
+                            or old.get("run_id") != run_id
+                            or old.get("task_id") != call.get("task_id")
+                            or old.get("actor_id") != call.get("instance_id")
+                            or old.get("call_ref") != call_ref
+                            or not isinstance(feedback, dict)
+                            or feedback.get("previous_response_ref") != receipt_ref):
+                        continue
+                    try:
+                        saved_at = datetime.fromisoformat(
+                            created_at.replace("Z", "+00:00")
+                        ).timestamp()
+                    except (AttributeError, TypeError, ValueError, OverflowError):
+                        continue
+                    if (saved_at >= receipt_at
+                            and old.get("phase") == "ready_model"
+                            and old.get("work_id") is None
+                            and feedback.get("status") == "partial"
+                            and feedback.get("finish_reason") == "stop"
+                            and feedback.get("error_kind") is None):
+                        recoveries.append(old)
+                return len(recoveries) == 1
+
+            partial_validator = captured_empty_partial_ok
+
+            def authenticated_user_replan_ok(intent, call, work):
+                """Tie a no-HTTP supersession to one accepted task direction."""
+                call_ref = intent.get("call_ref")
+                if (not isinstance(call_ref, dict)
+                        or not isinstance(call_ref.get("id"), str)):
+                    return False
+                intent_ref = {"kind": "model_request_intent",
+                              "id": f"model-intent:{call_ref['id']}:1", "version": 1}
+                matches = [(event, created_at) for event, created_at in replans
+                           if event.get("reason") == "new_user_input_before_dispatch"
+                           and event.get("old_call_ref") == call_ref
+                           and event.get("old_intent_ref") == intent_ref]
+                if len(matches) != 1:
+                    return False
+                event, _created_at = matches[0]
+                user_ref = event.get("user_input_ref")
+                control_ref = event.get("control_ref")
+                if (not isinstance(user_ref, dict)
+                        or not isinstance(control_ref, dict)
+                        or set(user_ref) != {"kind", "id", "version"}
+                        or set(control_ref) != {"kind", "id", "version"}
+                        or user_ref.get("kind") != "mission_user_input"
+                        or user_ref.get("version") != 1
+                        or not isinstance(user_ref.get("id"), str)
+                        or control_ref.get("kind") != "mission_task_control"
+                        or type(control_ref.get("version")) is not int
+                        or not isinstance(control_ref.get("id"), str)):
+                    return False
+                user = dict(user_inputs).get(user_ref["id"])
+                saved_control = control_versions.get((
+                    control_ref["id"], control_ref["version"],
+                ))
+                spec = work.get("spec") if isinstance(work, dict) else None
+                request = user.get("request") if isinstance(user, dict) else None
+                if not all(isinstance(value, dict) for value in (
+                    user, saved_control, spec, request,
+                )):
+                    return False
+                return bool(
+                    event.get("external_action") == "none"
+                    and user.get("kind") == "direction"
+                    and user.get("origin") == "authenticated_local_user"
+                    and user.get("mission_id") == child.get("mission_id")
+                    and user.get("run_id") == run_id
+                    and user.get("actor_id") == call.get("instance_id")
+                    and user.get("task_id") == call.get("task_id")
+                    and user.get("actor_ref") == {"kind": "agent_instance",
+                                                  "id": call.get("instance_id"),
+                                                  "version": 1}
+                    and user.get("task_ref") == spec.get("proposal_ref")
+                    and request.get("kind") == "direction"
+                    and request.get("runId") == run_id
+                    and request.get("targetAgentId") == call.get("instance_id")
+                    and request.get("taskId") == call.get("task_id")
+                    and request.get("requestId") == user.get("request_id")
+                    and request.get("text") == user.get("text")
+                    and isinstance(user.get("text"), str) and bool(user["text"])
+                    and saved_control.get("mission_id") == child.get("mission_id")
+                    and saved_control.get("run_id") == run_id
+                    and saved_control.get("actor_id") == call.get("instance_id")
+                    and saved_control.get("task_id") == call.get("task_id")
+                    and saved_control.get("call_ref") == call_ref
+                    and saved_control.get("phase") == "ready_model"
+                    and saved_control.get("work_id") is None
+                )
+
             def historical_unknown_ok(item):
                 sha = item.get("request_sha256")
                 marker = dispatch_by_sha.get(sha)
@@ -1737,12 +3198,14 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                         item["estimated_input_tokens"] + item["output_reservation"])
                     and marker.get("status") == "attempted_external_effect"
                     and marker.get("mission_id") == child.get("mission_id")
-                    and marker.get("credential_profile") == case["credential_profile"]
+                    and marker.get("credential_profile") == credential_for_request(
+                        sha)["credential_profile"]
                     and marker.get("receipt_ref") is None
                     and isinstance(intent, dict) and intent.get("request_sha256") == sha
                     and isinstance(call, dict) and isinstance(config, dict)
                     and intent.get("call_ref") == marker.get("call_ref")
-                    and intent.get("credential_profile") == case["credential_profile"]
+                    and intent.get("credential_profile") == credential_for_request(
+                        sha)["credential_profile"]
                     and intent.get("request_token_estimate", {}).get("tokens")
                     == item["estimated_input_tokens"]
                     and recovery.get("intent_ref") == intent_ref
@@ -1890,7 +3353,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                     and sha not in expected_sha and sha not in response_by_sha
                     and marker.get("status") == "blocked_before_external_effect"
                     and marker.get("mission_id") == child.get("mission_id")
-                    and marker.get("credential_profile") == case["credential_profile"]
+                    and marker.get("credential_profile") == credential_for_request(
+                        sha)["credential_profile"]
                     and marker.get("receipt_ref") is None
                     and isinstance(intent_ref, dict) and intent_ref == {
                         "kind": "model_request_intent",
@@ -1904,7 +3368,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                     and intent.get("mission_id") == child.get("mission_id")
                     and intent.get("call_ref") == call_ref
                     and intent.get("request_sha256") == sha
-                    and intent.get("credential_profile") == case["credential_profile"]
+                    and intent.get("credential_profile") == credential_for_request(
+                        sha)["credential_profile"]
                     and call.get("mission_id") == child.get("mission_id")
                     and call.get("task_id") == work["spec"].get("proposal_ref", {}).get("id")
                     and call.get("instance_id") == work["spec"].get("actor_id")
@@ -1931,7 +3396,8 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                          and control[0].get("actor_id") == intent.get("instance_id")
                          and control[0].get("task_id") == intent.get("task_id")
                          and control[0].get("mission_id") == child.get("mission_id")
-                         and control[0].get("alias") in child.get("agent_ids", []))
+                         and (control[0].get("alias") in child.get("agent_ids", [])
+                              or accepted_invited_actor(intent, work["spec"].get("proposal_ref"))))
                 )
 
             terminal_recoveries = ([(identifier, body) for identifier, body in recoveries
@@ -1989,6 +3455,121 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             extra_intents = [body for body in selected_intents
                              if body.get("request_sha256") not in expected_sha | blocked_sha]
 
+            def prior_prepared_replan_ok(intent, call, work_id, work, capacity, spec):
+                """Match one inert source-free replan to its copied prior phase."""
+                budget_ref = work.get("superseded_budget_ref")
+                prior_lineage = case.get("resume_lineage")
+                if (work.get("status_basis") != "prepared_request_replanned_before_dispatch"
+                        or work.get("superseded_intent_ref") is not None
+                        or not isinstance(budget_ref, dict)
+                        or budget_ref.get("kind") != "mission_call_budget"
+                        or budget_ref.get("id") != call.get("call_id")
+                        or type(budget_ref.get("version")) is not int
+                        or not isinstance(prior_lineage, dict)
+                        or prior_lineage.get("source_run_id") != run_id
+                        or capacity.get("diagnostic") != "pre_dispatch_preparation_replanned"):
+                    return False
+                def saved_body(connection, kind, identifier, version=None):
+                    query = "SELECT body FROM records WHERE kind=? AND id=?"
+                    parameters = [kind, identifier]
+                    if version is not None:
+                        query += " AND version=?"
+                        parameters.append(version)
+                    query += " ORDER BY version DESC LIMIT 1"
+                    row = connection.execute(query, parameters).fetchone()
+                    return json.loads(row[0]) if row else None
+
+                with sqlite3.connect((state / "state.sqlite3").as_uri()
+                                     + "?mode=ro", uri=True) as current_db:
+                    current_budget = saved_body(current_db, "mission_call_budget",
+                                                budget_ref["id"], budget_ref["version"])
+                    current_attempt = saved_body(current_db, "agent_attempt",
+                                                 spec.get("attempt_id"))
+                # A no-effect replan remains in every later copied state. Walk
+                # only the pinned, one-phase-at-a-time lineage until the
+                # original queued version is found; do not mistake an already
+                # superseded intermediate copy for the origin.
+                origin_ok = False
+                lineage = prior_lineage
+                expected_phase = phase - 1
+                visited = {source_case}
+                while expected_phase >= 1 and isinstance(lineage, dict):
+                    prior_case = Path(lineage.get("source_case", "")).resolve()
+                    prior_state = prior_case / "state"
+                    if (prior_case.parent != private or prior_case in visited
+                            or not (prior_state / "state.sqlite3").is_file()
+                            or prior_state.is_symlink()
+                            or (prior_state / "state.sqlite3").is_symlink()
+                            or _state_digest(prior_state)
+                            != lineage.get("source_state_sha256")):
+                        return False
+                    visited.add(prior_case)
+                    prior_case_data = json.loads((prior_case / "case.json").read_text())
+                    if (prior_case_data.get("run_id") != run_id
+                            or prior_case_data.get("phase", 1) != expected_phase):
+                        return False
+                    with sqlite3.connect((prior_state / "state.sqlite3").as_uri()
+                                         + "?mode=ro", uri=True) as prior_db:
+                        old_intent = saved_body(prior_db, "model_request_intent",
+                                                f"model-intent:{call['call_id']}:1", 1)
+                        old_call = saved_body(prior_db, "agent_call", call["call_id"], 1)
+                        old_budget = saved_body(prior_db, "mission_call_budget",
+                                                budget_ref["id"], budget_ref["version"])
+                        old_work = saved_body(prior_db, "executor_work", work_id)
+                        old_capacity = saved_body(prior_db, "capacity_operation",
+                                                  work_id.replace(
+                                                      "executor-work:", "executor-cap:", 1))
+                        old_attempt = saved_body(prior_db, "agent_attempt",
+                                                 spec.get("attempt_id"))
+                    if (old_intent != intent or old_call != call
+                            or not isinstance(old_budget, dict)
+                            or old_budget != current_budget
+                            or old_budget.get("call_ref") != intent.get("call_ref")
+                            or old_budget.get("source_turn_mode")
+                            != "source_free_recovery"
+                            or not isinstance(old_work, dict)
+                            or old_work.get("spec") != spec
+                            or not isinstance(old_capacity, dict)
+                            or old_capacity.get("attempts") != []
+                            or old_capacity.get("reservation") is not False
+                            or old_capacity.get("local_active") is not False
+                            or old_capacity.get("external_active") is not False
+                            or old_capacity.get("output_ref") is not None):
+                        return False
+                    if (old_work.get("phase") == "pending"
+                            and old_work.get("receipt_ref") is None
+                            and old_work.get("result_ref") is None
+                            and old_capacity.get("phase") in {"queued", "waiting"}
+                            and isinstance(old_attempt, dict)
+                            and old_attempt.get("status") == "running"):
+                        origin_ok = True
+                        break
+                    if (old_work.get("phase") != "superseded"
+                            or old_work.get("status_basis")
+                            != "prepared_request_replanned_before_dispatch"
+                            or old_capacity.get("phase") != "canceled"
+                            or old_capacity.get("diagnostic")
+                            != "pre_dispatch_preparation_replanned"
+                            or not isinstance(old_attempt, dict)
+                            or old_attempt.get("status") != "superseded"):
+                        return False
+                    lineage = prior_case_data.get("resume_lineage")
+                    expected_phase -= 1
+                matching_replans = [body for body, _ in replans
+                                    if body.get("old_call_ref") == intent.get("call_ref")
+                                    and body.get("old_budget_ref") == budget_ref
+                                    and body.get("external_action") in {None, "none"}]
+                return bool(
+                    origin_ok
+                    and intent.get("source_refs") == []
+                    and intent.get("source_decisions") == []
+                    and isinstance(current_attempt, dict)
+                    and current_attempt.get("status") == "superseded"
+                    and current_attempt.get("status_basis")
+                    == "prepared_call_replaced_before_dispatch"
+                    and len(matching_replans) == 1
+                )
+
             def undispatched_intent_ok(intent):
                 call_ref_pending = intent.get("call_ref")
                 if not isinstance(call_ref_pending, dict):
@@ -2007,6 +3588,65 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 call = call_by_id.get(call_ref_pending.get("id"), {})
                 config = config_by_id.get(call.get("configuration_id"), {})
                 spec = work.get("spec") if isinstance(work.get("spec"), dict) else {}
+                supersession_reason = work.get("status_basis")
+                prepared_replan_ok = (
+                    prior_prepared_replan_ok(intent, call, work_id, work, capacity, spec)
+                    if supersession_reason == "prepared_request_replanned_before_dispatch"
+                    else False
+                )
+                legacy_repair = None
+                if supersession_reason == "legacy_contributor_completed_shared_proposal":
+                    matches_repair = [body for _, body in legacy_completion_repairs
+                                      if body.get("old_intent_ref") == {
+                                          "kind": "model_request_intent",
+                                          "id": f"model-intent:{call_ref_pending['id']}:1",
+                                          "version": 1,
+                                      }]
+                    legacy_repair = (matches_repair[0] if len(matches_repair) == 1 else None)
+                old_proposal_ref = (legacy_repair.get("old_proposal_ref", {})
+                                    if isinstance(legacy_repair, dict) else {})
+                new_proposal_ref = (legacy_repair.get("new_proposal_ref", {})
+                                    if isinstance(legacy_repair, dict) else {})
+                old_proposal = proposal_versions.get(
+                    (old_proposal_ref.get("id"), old_proposal_ref.get("version")))
+                new_proposal = proposal_versions.get(
+                    (new_proposal_ref.get("id"), new_proposal_ref.get("version")))
+                legacy_repair_ok = bool(
+                    isinstance(legacy_repair, dict)
+                    and legacy_repair.get("schema")
+                    == "ora.mission_legacy_contributor_repair.v1"
+                    and legacy_repair.get("category")
+                    == "legacy_contributor_completion_repair"
+                    and legacy_repair.get("run_id") == run_id
+                    and legacy_repair.get("mission_id") == child.get("mission_id")
+                    and legacy_repair.get("external_action") == "none"
+                    and old_proposal_ref.get("kind") == "board_proposal"
+                    and new_proposal_ref.get("kind") == "board_proposal"
+                    and old_proposal_ref.get("id") == new_proposal_ref.get("id")
+                    == call.get("task_id")
+                    and type(old_proposal_ref.get("version")) is int
+                    and type(new_proposal_ref.get("version")) is int
+                    and old_proposal_ref["version"] >= 2
+                    and new_proposal_ref["version"] == old_proposal_ref["version"] + 1
+                    and isinstance(old_proposal, dict)
+                    and isinstance(new_proposal, dict)
+                    and old_proposal.get("status") == "completed"
+                    and new_proposal.get("status") == "open"
+                    and old_proposal.get("mission_id") == child.get("mission_id")
+                    and new_proposal.get("mission_id") == child.get("mission_id")
+                    and old_proposal.get("actor_ref") == new_proposal.get("actor_ref")
+                    == {"kind": "agent_instance", "id": call.get("instance_id"),
+                        "version": 1}
+                    and old_proposal.get("outcome_ref")
+                    == new_proposal.get("outcome_ref")
+                    == legacy_repair.get("peer_outcome_ref")
+                    and legacy_repair.get("control_ref", {}).get("kind")
+                    == "mission_task_control"
+                    and legacy_repair.get("control_ref", {}).get("id")
+                    == call.get("task_id", "").replace("task-", "mission-control-", 1)
+                    and legacy_repair.get("peer_outcome_ref", {}).get("kind")
+                    == "board_outcome"
+                )
                 cap_estimate = (capacity.get("request_token_estimate")
                                 if isinstance(capacity, dict) else None)
                 cap_estimate = cap_estimate if isinstance(cap_estimate, dict) else {}
@@ -2029,20 +3669,36 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                     and call.get("instance_id") == spec.get("actor_id")
                     and intent.get("mission_id") == child.get("mission_id")
                     and intent.get("call_ref") == call_ref_pending
-                    and intent.get("credential_profile") == case["credential_profile"]
+                    and intent.get("credential_profile") == credential_for_request(
+                        intent.get("request_sha256"))["credential_profile"]
                     and intent.get("request_sha256") not in dispatch_by_sha
                     and intent.get("request_sha256") not in response_by_sha
-                    and (superseded and (
-                        work.get("status_basis") == "new_peer_input_before_dispatch"
-                        and work.get("superseded_intent_ref") == {
+                    and (superseded and ((
+                        supersession_reason in {
+                            "new_peer_input_before_dispatch",
+                            "new_user_input_before_dispatch",
+                            "prepared_request_replanned_before_dispatch",
+                        }
+                        or supersession_reason
+                        == "legacy_contributor_completed_shared_proposal"
+                        and legacy_repair_ok
+                    )
+                        and (work.get("superseded_intent_ref") == {
                             "kind": "model_request_intent",
                             "id": f"model-intent:{call_ref_pending['id']}:1", "version": 1,
-                        }
+                        } or prepared_replan_ok)
                         and not controls_for_call
                         and capacity.get("phase") == "canceled"
-                        and capacity.get("diagnostic") == "new_peer_input_before_dispatch"
+                        and (capacity.get("diagnostic") == supersession_reason
+                             or prepared_replan_ok)
                         and capacity.get("cancel_requested") is True
                         and capacity.get("attempts") == []
+                        and (supersession_reason == "new_peer_input_before_dispatch"
+                             or supersession_reason
+                             == "legacy_contributor_completed_shared_proposal"
+                             and legacy_repair_ok
+                             or prepared_replan_ok
+                             or authenticated_user_replan_ok(intent, call, work))
                     ) or not superseded and (
                         work.get("phase") == "pending"
                         and work.get("superseded_intent_ref") is None
@@ -2120,6 +3776,11 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                 == len(extra_intents)
                 and all(undispatched_intent_ok(item) for item in extra_intents)
                 and all(saved_attempt_ok(item) for item in observed)
+                and all(sum(
+                    historical_definitive_rejection_work(work_id, work, sha)
+                    for work_id, work in works
+                    if work.get("mission_id") == child.get("mission_id")
+                ) == 1 for sha in prior_definitive_shas)
                 and last_rate_wait_ok
                 and all(historical_unknown_ok(item) for item in historical_unknown)
                 and (not uncertain_stop or recovered_uncertain_stop
@@ -2132,10 +3793,19 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                         and work.get("phase") == "model_response_lost"
                         or work_id in allowed_blocked_work
                         and work.get("phase") == "superseded"
+                        or work.get("phase") == "pending"
+                        and (work.get("spec") or {}).get("call_id") in partial_call_ids
+                        and work.get("receipt_ref") is None
+                        and work.get("result_ref") is None
+                        or work.get("phase") == "pending"
+                        and (work.get("spec") or {}).get("call_id") in transient_call_ids
+                        and work.get("receipt_ref") is None
+                        and work.get("result_ref") is None
                         or uncertain_stop and work_id == work_id_for_uncertain
                         and work.get("phase") == "pending"
                         or work_id in allowed_undispatched_work
                         and work.get("phase") in {"pending", "superseded"}
+                        or historical_definitive_rejection_work(work_id, work)
                         for work_id, work in works
                         if work.get("mission_id") == child.get("mission_id"))
             )
@@ -2177,10 +3847,14 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
                            and type(recovered[0].get("retry_at")) in {int, float}
                            and math.isfinite(recovered[0]["retry_at"])
                            and recovered[0]["retry_at"] >= 0)
+        elif status in _RECOVERED_SERVER_ERRORS:
+            recovery_ok = transient_ok.get(last.get("request_sha256"), False)
         else:
             recovery_ok = True
         observation_receipts_ok = False
         last_response_ref = rejection_ref
+    saved_evaluation_outcome = ("other" if expected_outcome
+                                == "all_credentials_daily_exhausted" else expected_outcome)
     selected_evaluations = [body for identifier, body in evaluations
                             if identifier == f"evaluation-observation:{run_id}"]
     if (child.get("status") != "active"
@@ -2206,7 +3880,7 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             or bool(saved_profile.get("allowVision", False))
             != request_data.get("allow_vision", False)
             or len(selected_evaluations) != 1
-            or selected_evaluations[0].get("outcome") != expected_outcome
+            or selected_evaluations[0].get("outcome") != saved_evaluation_outcome
             or selected_evaluations[0].get("model_http_attempts") != prior["model_http_attempts"]
             or selected_evaluations[0].get("retrieval_http_attempts")
             != prior["retrieval_http_attempts"]
@@ -2230,7 +3904,7 @@ def _resume_source(root: Path, source_case: Path, request_data: dict,
             "prior_cumulative_budget_name": aggregate_path.name,
             "prior_cumulative_budget_sha256": hashlib.sha256(aggregate_path.read_bytes()).hexdigest(),
             "next_phase": phase + 1,
-            "source_outcome": expected_outcome,
+            "source_outcome": saved_evaluation_outcome,
             "source_boundary": ("recovered_uncertain_model_response"
                                 if recovered_uncertain_stop else
                                 "uncertain_model_response" if uncertain_stop else
@@ -2275,7 +3949,11 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
              accounting_only=False, until_complete=False, start_request: dict | None = None,
              followup_state: Path | None = None, followup_request: dict | None = None,
              resume_case: Path | None = None,
-             token_ceiling_increase: int | None = None) -> dict:
+             token_ceiling_increase: int | None = None,
+             enable_credential_failover: bool = False,
+             pre_http_guard=None) -> dict:
+    if type(enable_credential_failover) is not bool or enable_credential_failover and accounting_only:
+        raise ValueError("Credential failover requires an explicit finite case")
     if start_request is not None and followup_request is not None:
         raise ValueError("Choose a start or follow-up request")
     if resume_case is not None and (bool(start_request) == bool(followup_request)
@@ -2318,7 +3996,7 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
     elif start_request is not None:
         allowed = {"request_id", "question", "scope", "evidence_text", "agent_ids",
                    "required_agent_ids", "credential_profile", "allow_vision",
-                   "agent_models"}
+                   "agent_models", "actor_routes"}
         if not isinstance(start_request, dict) or set(start_request) - allowed:
             raise ValueError("Start metadata contains unsupported fields")
         if start_request.get("credential_profile") not in {"primary", "backup"}:
@@ -2326,6 +4004,14 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
         if ("agent_models" in start_request and start_request["agent_models"] is not None
                 and type(start_request["agent_models"]) is not dict):
             raise ValueError("Per-agent model choices must be a mapping")
+        if type(start_request.get("actor_routes", False)) is not bool:
+            raise ValueError("Actor routing must be an explicit boolean")
+        selected_agents = start_request.get("agent_ids", [])
+        if (type(selected_agents) is not list
+                or any(type(alias) is not str for alias in selected_agents)):
+            raise ValueError("Start agents must be a list of aliases")
+        if {"agent-baxt", "agent-neat"} & set(selected_agents):
+            raise ValueError("This Groq-only validator cannot budget other providers")
         request_data = {**start_request, "allow_vision": start_request.get("allow_vision", False)}
     allow_vision = request_data.get("allow_vision", False) if request_data else False
     if type(allow_vision) is not bool:
@@ -2338,7 +4024,8 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                                     deadline_seconds=deadline_seconds,
                                     accounting_only=accounting_only,
                                     until_complete=until_complete,
-                                    token_ceiling_increase=token_ceiling_increase)
+                                    token_ceiling_increase=token_ceiling_increase,
+                                    enable_credential_failover=enable_credential_failover)
                       if resume_case is not None else None)
     phase_limits = (resume_lineage["next_phase_limits"] if resume_lineage is not None
                     else {"model": model_limit, "tokens": token_limit,
@@ -2371,7 +4058,10 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
         ):
             raise ValueError("Stopped cumulative ledger changed during the private copy")
     manifest = freeze(root, folder, run_id, credential_profile,
-                      share_provider_limits=execution_mode == "live")
+                      share_provider_limits=execution_mode == "live",
+                      enable_credential_failover=enable_credential_failover,
+                      actor_routes=request_data.get("actor_routes", False)
+                      if request_data is not None and not followup else False)
     if followup and resume_lineage is None:
         shutil.copytree(followup_state, folder / "state")
     allow_qwen_text = (
@@ -2395,6 +4085,7 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
     try:
         from ora.contracts.models import LiveFollowupRequest, LiveStartRequest
         from ora.mission import MissionService
+        from ora.models.gemini_profiles import GeminiCredentialProfiles
         from ora.observability.config import runtime_export_config
         from ora.observability.evaluation import (
             advance_evaluation_observation,
@@ -2431,6 +4122,8 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                     "parent_run_id", "parent_snapshot_id", "target_id", "target_version"
                 )} if followup else None),
                 "copied_parent_state_sha256": parent_digest}
+    if enable_credential_failover:
+        selected["credential_failover_enabled"] = True
     if resume_lineage is not None:
         saved_revision = (resume_lineage["token_ceiling_revision"]
                           or resume_lineage["last_token_ceiling_revision"])
@@ -2438,6 +4131,8 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
             selected["token_ceiling_revision"] = saved_revision
     if request_data is not None and not followup and "agent_models" in request_data:
         selected["agent_models"] = request_data["agent_models"]
+    if request_data is not None and not followup:
+        selected["actor_routes"] = request_data.get("actor_routes", False)
     if allow_qwen_text or "agent_models" in selected:
         selected["model_selection"] = "per_agent"
     if resume_lineage is not None:
@@ -2458,6 +4153,7 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
         "comparison": "none; natural choice and single-task support only",
     })
     host = None
+    failover_policy_ref = None
     outcome = "observation_window_ended"
     original_http = urllib.request.AbstractHTTPHandler.do_open
     starting_threads = {thread.ident for thread in threading.enumerate()}
@@ -2483,12 +4179,19 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                     raise urllib.error.HTTPError(fullurl.full_url, result.status,
                                                  result.reason, result.headers, result)
                 return result
-            return budget.open(perform, handler, request, timeout=getattr(request, "timeout", 120))
+            return budget.open(
+                perform, handler, request, timeout=getattr(request, "timeout", 120),
+                pre_http_guard=pre_http_guard,
+            )
 
         urllib.request.AbstractHTTPHandler.do_open = observed_http
         try:
             host = MissionService(runtime, folder / "state", execution_mode=execution_mode,
                                   start_supervisor=False,
+                                  gemini_profiles=(GeminiCredentialProfiles(runtime)
+                                                   if request_data is not None and not followup
+                                                   and request_data.get("actor_routes") is True
+                                                   else None),
                                   trace_config=(runtime_export_config(runtime)
                                                 if execution_mode == "live" else None))
             if resume_lineage is not None:
@@ -2505,6 +4208,7 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                         != resume_lineage["source_outcome"]
                         or (resume_lineage["source_boundary"] not in {
                             "uncertain_model_response", "recovered_uncertain_model_response",
+                            "pre_http_no_effect",
                         }
                             and last_response is None)
                         or (last_response is not None and (
@@ -2543,7 +4247,8 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                 if budget.data.get("stop_reason"):
                     return False
                 if (phase_limits["model"] is not None
-                        and len(budget.data["model_attempts"]) >= phase_limits["model"]):
+                and _prior_accounting(budget.data)["model_http_attempts"]
+                >= phase_limits["model"]):
                     budget.stop("model_attempt_cap")
                 return schedule(control, **kwargs)
             host._schedule_model = bounded_schedule
@@ -2562,6 +4267,9 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
             assert run.run_id == run_id
             if resume_lineage is not None and run.reused is not True:
                 raise ValueError("Resume must reuse the exact existing run")
+            failover_policy_ref = (host.enable_credential_failover(
+                run_id, f"evaluation-failover:{request_id}",
+            ) if enable_credential_failover else None)
             if resume_lineage is not None and resume_lineage["source_boundary"] == (
                 "uncertain_model_response"
             ):
@@ -2631,6 +4339,10 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                 if status in {"cancelled", "failed"}:
                     outcome = "mission_" + status
                     budget.stop(outcome)
+                if enable_credential_failover:
+                    if _all_open_model_work_daily_held(host, run_id, time.time()):
+                        outcome = "all_credentials_daily_exhausted"
+                        budget.stop(outcome)
                 if accounting_only:
                     controls = host._controls(run_id)
                     if any(item["body"].get("operator_credential_hold") for item in controls):
@@ -2669,6 +4381,8 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                     dispatch_drain_error = type(exc).__name__
                 if dispatch_drain_status != "settled" and outcome == "completed":
                     outcome = "dispatch_drain_incomplete"
+                if outcome == "observation_window_ended" and budget.data.get("stop_reason"):
+                    outcome = budget.data["stop_reason"]
                 if outcome != "completed" and not budget.data.get("stop_reason"):
                     try:
                         budget.stop(outcome)
@@ -2742,7 +4456,7 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                       "controller_elapsed_seconds": controller_stop_elapsed,
                       "post_controller_finalization_seconds": total_elapsed - controller_stop_elapsed,
                       "evaluation_observation_saved": evaluation_observation_saved,
-                      "model_attempts": len(budget.data["model_attempts"]),
+                      "model_attempts": _prior_accounting(budget.data)["model_http_attempts"],
                       "retrieval_attempts": len(budget.data["retrieval_attempts"]),
                       "settled_or_reserved_tokens": budget.data["planned_tokens"],
                       "peak_planned_tokens": budget.data["peak_planned_tokens"],
@@ -2760,6 +4474,8 @@ def run_case(root: Path, folder: Path, *, execution_mode="live", deadline_second
                       "dispatch_drain_error": dispatch_drain_error,
                       "shutdown_pending": shutdown_pending,
                       "tracing": host.tracing_status() if host else {"enabled": False},
+                      **({"credential_failover_policy_ref": failover_policy_ref}
+                         if enable_credential_failover and failover_policy_ref else {}),
                       "loaded_code_hashes": {str(Path(module.__file__).resolve()): hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
                                              for name, module in list(sys.modules.items()) if name.startswith("ora.")
                                              and getattr(module, "__file__", None) and Path(module.__file__).is_file()},
@@ -2856,6 +4572,8 @@ def main(argv=None):
     parser.add_argument("--token-limit", type=int, default=55_000)
     parser.add_argument("--resume-token-ceiling-increase", type=int,
                         help="Explicit positive addition to a stopped finite case's cumulative token ceiling")
+    parser.add_argument("--enable-credential-failover", action="store_true",
+                        help="Opt this finite run into same-model Primary/Backup daily-limit failover")
     parser.add_argument("--retrieval-limit", type=int, default=4)
     parser.add_argument("--deadline-seconds", type=int, default=600)
     args = parser.parse_args(argv)
@@ -2882,6 +4600,8 @@ def main(argv=None):
             parser.error("Finite --resume-case needs explicit cumulative limits and deadline")
     if args.no_aggregate_limits != args.until_complete:
         parser.error("--no-aggregate-limits and --until-complete must be used together")
+    if args.enable_credential_failover and args.no_aggregate_limits:
+        parser.error("Credential failover requires a finite case")
     if args.no_model_call_cap:
         if args.no_aggregate_limits or any(word == "--model-limit" or word.startswith("--model-limit=")
                                           for word in (argv if argv is not None else sys.argv[1:])):
@@ -2914,6 +4634,8 @@ def main(argv=None):
                            until_complete=args.until_complete)
         if args.resume_case:
             preview["resume_case"] = str(args.resume_case)
+        if args.enable_credential_failover:
+            preview["credential_failover_enabled"] = True
         if args.resume_token_ceiling_increase is not None:
             preview["resume_token_ceiling_increase"] = args.resume_token_ceiling_increase
             preview["effective_cumulative_token_ceiling"] = (
@@ -2922,6 +4644,8 @@ def main(argv=None):
             preview["allow_vision"] = True
         if start_request is not None and "agent_models" in start_request:
             preview["agent_models"] = start_request["agent_models"]
+        if start_request is not None and start_request.get("actor_routes") is True:
+            preview["actor_routes"] = True
         print(json.dumps(preview, indent=2))
         return 0
     result = run_case(ROOT, args.output, model_limit=args.model_limit,
@@ -2931,7 +4655,8 @@ def main(argv=None):
                       start_request=start_request,
                       followup_state=args.followup_state, followup_request=followup_request,
                       resume_case=args.resume_case,
-                      token_ceiling_increase=args.resume_token_ceiling_increase)
+                      token_ceiling_increase=args.resume_token_ceiling_increase,
+                      enable_credential_failover=args.enable_credential_failover)
     print(json.dumps({key: value for key, value in result.items() if key != "loaded_code_hashes"}, indent=2))
     return 0 if result["outcome"] == "completed" and result["dispatch_drain_status"] == "settled" and (
         not args.resume_case or result["resume_integrity_complete"]

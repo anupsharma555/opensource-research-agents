@@ -219,6 +219,16 @@ def test_persistent_notice_keeps_explicit_absent_role_route(
             and '"status":"failed_peer_request_still_unresolved"' in message["content"]
         )
         assert "peer_routes.invite_absent" in notice["next_action"]
+        assert "Assess whether the failed request still serves this task" in notice[
+            "next_action"
+        ]
+        assert "If the check remains useful" in notice["next_action"]
+        assert "scope_completion to explain why no new check is needed" in notice[
+            "next_action"
+        ]
+        assert "For the explicitly requested absent configured role, use" not in notice[
+            "next_action"
+        ]
         assert "answer_request_id" not in notice["next_action"]
         observed["notice"] = notice
         return answer("The requested role is still absent.", 2)
@@ -233,6 +243,8 @@ def test_persistent_notice_keeps_explicit_absent_role_route(
         ))
         for _ in range(500):
             host._drive_run(host._run(run.run_id))
+            if errors := host._fixture_transport_errors:
+                raise errors[0]
             if "notice" in observed:
                 break
             time.sleep(.005)
@@ -247,8 +259,9 @@ def test_persistent_notice_keeps_explicit_absent_role_route(
 @pytest.mark.parametrize("required", [
     ["agent-synthesis"], ["agent-synthesis", "agent-critique"],
 ])
+@pytest.mark.parametrize("bundle_available", [False, True])
 def test_received_request_can_be_answered_after_invalid_self_request(
-    tmp_path, monkeypatch, required,
+    tmp_path, monkeypatch, required, bundle_available,
 ) -> None:
     saved = {}
     critic_turns = 0
@@ -337,6 +350,11 @@ def test_received_request_can_be_answered_after_invalid_self_request(
                 in message["content"]
             )
             assert "answer_request_id" in cue["next_action"]
+            assert "finish current work" in cue["next_action"]
+            assert ("To reply while continuing" in cue["next_action"]) == bundle_available
+            if bundle_available:
+                assert cue["next_action"].startswith("To reply while continuing")
+                assert "use peer_request separately or include followup_request" in cue["next_action"]
             return tool("peer_request", {
                 "target_instance_id": saved["critic_id"],
                 "question": "Check this claim independently.",
@@ -370,6 +388,14 @@ def test_received_request_can_be_answered_after_invalid_self_request(
             agent_ids=["agent-synthesis", "agent-critique"],
             required_agent_ids=required,
         ))
+        if not bundle_available:
+            saved_run = host._run(run.run_id)
+            host.store.transact("legacy-peer-reply-cue", {}, lambda tx: tx.put(
+                "mission_run", saved_run["id"], {
+                    key: value for key, value in saved_run["body"].items()
+                    if key != "peer_turn_tool_version"
+                }, expected_version=saved_run["version"]),
+                mission_id=saved_run["body"]["mission_id"])
         sage = host._control(run.run_id, "agent-synthesis")
         critic = host._control(run.run_id, "agent-critique")
         saved["critic_id"] = critic["body"]["actor_id"]
@@ -385,6 +411,8 @@ def test_received_request_can_be_answered_after_invalid_self_request(
         host._deliver_pending(critic["body"]["mission_id"])
         for _ in range(500):
             host._drive_run(host._run(run.run_id))
+            if errors := host._fixture_transport_errors:
+                raise errors[0]
             if host.store.records("mail_answer"):
                 break
             time.sleep(.005)
@@ -412,6 +440,8 @@ def test_received_request_can_be_answered_after_invalid_self_request(
         )
         for _ in range(500):
             host._drive_run(host._run(run.run_id))
+            if errors := host._fixture_transport_errors:
+                raise errors[0]
             if host._run(run.run_id)["body"]["status"] == "completed":
                 break
             time.sleep(.005)

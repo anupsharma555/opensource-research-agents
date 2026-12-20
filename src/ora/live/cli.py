@@ -43,6 +43,10 @@ def configure(parser):
             command.add_argument("--discovery-http", choices=("urllib", "httpx"), default="urllib",
                                  help="HTTPX pools provider connections and uses environment proxies; urllib also supports system proxies")
             command.add_argument("--run-budget-usd", type=float, default=0.10)
+            command.add_argument(
+                "--system-memory-dir", type=Path,
+                help="Optional private shared StateStore for reviewed lessons across mission state directories",
+            )
         elif action == "open":
             command.add_argument("--browser", action="store_true")
         elif action == "status":
@@ -334,6 +338,13 @@ def _create_host(root, state_dir, args):
         )
     from ora.mission import MissionService
     from ora.observability.config import runtime_export_config
+    from ora.state import StateStore
 
+    memory_dir = getattr(args, "system_memory_dir", None)
+    memory_store = (
+        StateStore(memory_dir.resolve()) if memory_dir is not None
+        and memory_dir.resolve() != state_dir.resolve() else None
+    )
     return MissionService(root, state_dir, trace_config=runtime_export_config(root),
-                          discovery_http=getattr(args, "discovery_http", "urllib"))
+                          discovery_http=getattr(args, "discovery_http", "urllib"),
+                          system_memory_store=memory_store)

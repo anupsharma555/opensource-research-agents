@@ -1,0 +1,4 @@
+interface:
+  display_name: "OS · Check foundation"
+  short_description: "Verify the repository offline foundation"
+  default_prompt: "Use $os-check-foundation to verify the repository offline and summarize what the checks established."

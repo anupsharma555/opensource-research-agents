@@ -22,7 +22,7 @@ from ora.models.token_estimate import (
 from ora.retrieval.providers import HTTPResult
 from ora.state import StateStore
 from ora.state.store import canonical
-from tests.mission.test_service import ROOT, answer, drain, service, tool
+from tests.mission.test_service import ROOT, answer, drain, serialized_source_packets, service, tool
 
 
 @pytest.mark.parametrize("requested", [800, 3000])
@@ -376,7 +376,7 @@ def test_over_16k_request_pages_and_does_not_claim_oversized_model_delivery(
         ] <= 8000
         assert budget["source_turn_mode"] == "source_free_recovery"
         assert intent["body"]["source_decisions"] == []
-        assert "source_packets" not in json.dumps(prepared["messages"])
+        assert not serialized_source_packets(prepared)
         index = json.loads(prepared["messages"][-1]["content"])
         navigation = index["source_read_delivery"]
         if navigation.get("details_in_current_tool_result"):

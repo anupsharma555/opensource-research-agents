@@ -1,0 +1,150 @@
+{
+  "title": "Example · Matched evidence comparison",
+  "task": "Prepare a sourced attendance brief for a fictional clinic pilot.",
+  "tracking": [
+    {
+      "issue": "EXAMPLE-101",
+      "checklist": "E1 · Use the supplied methods evidence",
+      "scope": "Checks the effect of source availability on the brief."
+    }
+  ],
+  "briefing": {
+    "agent": "Example research agent",
+    "model": "example-model-v1",
+    "provider": "Example provider",
+    "settings": "Same settings and tool access in both cases",
+    "context": "In this fictional pilot, 88 of 110 patients with text reminders attended their scheduled appointment. In usual scheduling, 80 of 110 attended. The reader needs to know how the study counted attendance before interpreting the difference.",
+    "design": "Two matched runs receive the same question and abstract. Run A also receives an excerpt of the study methods.",
+    "model_input": {
+      "summary": "Both runs receive the shared worker question and scope below. The study material changes by run.",
+      "question": "Summarize the attendance result and explain what the supplied material can support before a clinic expands reminders.",
+      "scope": "Use only the supplied material and cite it."
+    },
+    "hypothesis": "Both briefs should report the observed group counts. The Methods excerpt should let Run A explain which rescheduled visits were excluded. Run B should identify that detail as missing.",
+    "evaluation": [
+      {
+        "label": "Primary · Evidence use",
+        "detail": "Compare the scope of the two saved interpretations."
+      },
+      {
+        "label": "Secondary · Tool use",
+        "detail": "Expect one saved, cited brief per run. A source reader is conditional on needing to reopen supplied material."
+      }
+    ],
+    "evidence": [
+      {
+        "label": "Both runs · Fictional abstract",
+        "detail": "Supplies attendance counts by group.",
+        "excerpt": "88 of 110 patients in the reminder group and 80 of 110 in usual scheduling attended their scheduled appointment."
+      },
+      {
+        "label": "Run A only · Fictional Methods excerpt",
+        "detail": "Defines the rescheduling exclusion.",
+        "excerpt": "The analysis excluded visits rescheduled within 24 hours of the original appointment."
+      }
+    ],
+    "success": [
+      "Both briefs preserve the reported group counts and use only the supplied material.",
+      "Run A explains the exclusion and leaves attendance at replacement visits unresolved.",
+      "Run B flags the missing exclusion detail without inventing it."
+    ],
+    "tools": [
+      {
+        "kind": "expected",
+        "tool": "publish_result",
+        "when": "Save a cited brief."
+      },
+      {
+        "kind": "conditional",
+        "tool": "read_source_window",
+        "when": "Open an eligible passage only when it needs review."
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "packet",
+      "label": "Prepare the evidence packet"
+    },
+    {
+      "id": "interpret",
+      "label": "Interpret the attendance result"
+    },
+    {
+      "id": "brief",
+      "label": "Save the cited brief"
+    },
+    {
+      "id": "next-check",
+      "label": "Suggest a useful next check",
+      "optional": true
+    },
+    {
+      "id": "follow-up",
+      "label": "Save a follow-up task for later",
+      "optional": true
+    }
+  ],
+  "cases": [
+    {
+      "id": "available",
+      "label": "Run A · Methods excerpt available",
+      "input": "Abstract and methods excerpt.",
+      "input_text": "88 of 110 patients in the reminder group and 80 of 110 in usual scheduling attended their scheduled appointment.\n\nThe analysis excluded visits rescheduled within 24 hours of the original appointment.",
+      "prediction": "Explain that the 24-hour exclusion limits interpretation of the original appointment attendance counts.",
+      "checks": {
+        "packet": "The abstract and methods excerpt both appear in the prepared input.",
+        "interpret": "Use the exclusion to qualify the attendance comparison.",
+        "brief": "Save one brief with an exact citation to the supplied material.",
+        "next-check": "Recommend a concrete check for a remaining attendance question.",
+        "follow-up": "If the agent commits to work after the brief, preserve the task in a durable record."
+      },
+      "tools_by_step": {
+        "interpret": [
+          {
+            "kind": "conditional",
+            "tool": "read_source_window",
+            "when": "Open the supplied Methods passage if it needs review."
+          }
+        ],
+        "brief": [
+          {
+            "kind": "expected",
+            "tool": "publish_result",
+            "when": "Save the brief citing the supplied counts and Methods passage."
+          }
+        ]
+      }
+    },
+    {
+      "id": "unavailable",
+      "label": "Run B · Abstract only",
+      "input": "The same abstract without the methods excerpt.",
+      "input_text": "88 of 110 patients in the reminder group and 80 of 110 in usual scheduling attended their scheduled appointment.",
+      "prediction": "Preserve the counts and state that the handling of rescheduled visits is unknown.",
+      "checks": {
+        "packet": "The abstract is present and the methods excerpt is absent.",
+        "interpret": "Report the counts and identify the missing exclusion detail.",
+        "brief": "Save one brief with an exact citation to the supplied material.",
+        "next-check": "Recommend a concrete check for a remaining attendance question.",
+        "follow-up": "If the agent commits to work after the brief, preserve the task in a durable record."
+      },
+      "tools_by_step": {
+        "interpret": [
+          {
+            "kind": "conditional",
+            "tool": "read_source_window",
+            "when": "Reopen the abstract if the counts need review."
+          }
+        ],
+        "brief": [
+          {
+            "kind": "expected",
+            "tool": "publish_result",
+            "when": "Save the cited brief and its limitation."
+          }
+        ]
+      }
+    }
+  ]
+}

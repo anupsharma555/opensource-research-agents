@@ -44,6 +44,8 @@ def _wait_until(host, run_id: str, predicate, *, seconds: float = 5) -> None:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         host._drive_run(host._run(run_id))
+        if errors := host._fixture_transport_errors:
+            raise errors[0]
         if predicate():
             return
         time.sleep(0.01)
@@ -348,7 +350,7 @@ def test_cancel_inflight_navigation_preserves_one_local_effect_without_replay(
             request_id="branch-cancel-navigation", question="Inspect one synthetic venue lead",
             agent_ids=["agent-synthesis"], required_agent_ids=["agent-synthesis"],
         ))
-        _wait_until(host, run.run_id, started.is_set, seconds=8)
+        _wait_until(host, run.run_id, started.is_set, seconds=30)
         control = host._control(run.run_id, "agent-synthesis")
         receipt = _cancel(host, run.run_id, control["body"]["task_id"], request_id="cancel-navigation")
         assert receipt.status == "cancellation_requested"

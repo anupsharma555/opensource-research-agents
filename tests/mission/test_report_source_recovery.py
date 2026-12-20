@@ -48,6 +48,10 @@ def _prepared_host(tmp_path, monkeypatch, *, source_linked: bool = True):
     monkeypatch.setattr(bridge.adapter.credential_profiles, "is_enabled", lambda _name: True)
 
     def task_shape(tx):
+        control = tx.get("mission_task_control", "report-child-control")
+        tx.put(control["kind"], control["id"], {
+            **control["body"], "alias": "agent-synthesis", "work_id": "report-only-model-work",
+        }, expected_version=control["version"])
         old = tx.get("board_proposal", "report-task")
         return ref(tx.put(old["kind"], old["id"], {
             **old["body"], "next_action": "Review the saved report",
@@ -98,6 +102,7 @@ def _sibling_spec(host: MissionService, bridge) -> WorkSpec:
         control = tx.put("mission_task_control", "report-sibling-control", {
             "mission_id": "mission", "run_id": "report-sibling-run",
             "actor_id": sibling["id"], "task_id": proposal["id"], "source_refs": [],
+            "alias": "agent-literature-acquisition", "work_id": "report-sibling-model-work",
         })
         return {"task_ref": ref(proposal), "control_ref": ref(control)}
 
